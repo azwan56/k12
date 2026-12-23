@@ -6,6 +6,7 @@ import type { DbClient } from '../db/database.js';
 export interface SessionClaims {
   sub: string;
   provider: 'wechat' | 'phone' | 'dev';
+  pv?: number;
 }
 
 export interface AuthenticatedUser {
@@ -52,6 +53,18 @@ export function clearSessionCookie(res: Response, config: ServerConfig): void {
   });
 }
 
+function extractPwdVersion(metaJson: string | null | undefined): number {
+  if (!metaJson) return 0;
+  try {
+    const parsed = JSON.parse(metaJson) as { pwdVersion?: unknown };
+    return typeof parsed.pwdVersion === 'number' && Number.isFinite(parsed.pwdVersion)
+      ? Math.floor(parsed.pwdVersion)
+      : 0;
+  } catch {
+    return 0;
+  }
+}
+
 export function createAuthMiddleware(db: DbClient, config: ServerConfig) {
   return async (req: Request, _res: Response, next: NextFunction): Promise<void> => {
     try {
@@ -82,15 +95,29 @@ export function createAuthMiddleware(db: DbClient, config: ServerConfig) {
         photo_url: string | null;
         grade: string;
         provider: string;
+        phone_meta_json: string | null;
       }>(
-        `SELECT id, internal_email, display_name, avatar_id, photo_url, grade, provider
-         FROM users WHERE id = $1`,
+        `SELECT u.id, u.internal_email, u.display_name, u.avatar_id, u.photo_url, u.grade, u.provider,
+                ui.meta_json AS phone_meta_json
+         FROM users u
+         LEFT JOIN user_identities ui
+           ON ui.user_id = u.id AND ui.provider = 'phone_password'
+         WHERE u.id = $1`,
         [decoded.sub]
       );
 
       if (!row) {
         req.authUser = null;
         return next();
+      }
+
+      if (row.provider === 'phone' || decoded.provider === 'phone') {
+        const currentPv = extractPwdVersion(row.phone_meta_json);
+        const tokenPv = typeof decoded.pv === 'number' && Number.isFinite(decoded.pv) ? Math.floor(decoded.pv) : 0;
+        if (tokenPv !== currentPv) {
+          req.authUser = null;
+          return next();
+        }
       }
 
       req.authUser = {

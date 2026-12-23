@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  frontend:
+    name: Frontend lint, test & dual-track build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm test
+      - run: npm run build
+      - run: npm run build:cn
+      - name: Verify CN bundle excludes Firebase SDK
+        run: |
+          if grep -rnE "firestore\.googleapis\.com|identitytoolkit\.googleapis\.com|firebaseapp\.com" dist-cn/assets/; then
+            echo "::error::Firebase SDK leaked into CN bundle (dist-cn/assets/)"
+            exit 1
+          fi
+
+  server:
+    name: CN API server lint, test & build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: server/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm test
+      - run: npm run build

@@ -6,11 +6,13 @@ import { createApp } from '../app.js';
 import { loadConfig } from '../config.js';
 import { createDbClient } from '../db/database.js';
 import { ensureSchema } from '../db/schema.js';
+import { cleanupExpiredRecords } from '../services/cleanupService.js';
 import type { OpenAICompatClient } from '../services/qwenService.js';
 
 async function startTestServer(options?: {
   wechatFetch?: typeof fetch;
   smsFetch?: typeof fetch;
+  webhookFetch?: typeof fetch;
   qwenClient?: OpenAICompatClient;
   wechatOAuthEnabled?: boolean;
   smsConfigured?: boolean;
@@ -39,6 +41,7 @@ async function startTestServer(options?: {
     config,
     wechatFetch: options?.wechatFetch,
     smsFetch: options?.smsFetch,
+    webhookFetch: options?.webhookFetch,
     qwenClient: options?.qwenClient,
   });
 
@@ -784,6 +787,289 @@ test('guardian-assisted student password reset and self-service change-password'
       body: JSON.stringify({ phone: '13812345678', password: 'MonteSelfChanged1' }),
     });
     assert.equal(finalLogin.status, 200);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('security hardening: x-powered-by disabled, AI auth required, session revocation, single active reset code, daily SMS cap', async () => {
+  const sentSmsBodies: string[] = [];
+  const srv = await startTestServer({
+    smsConfigured: true,
+    smsFetch: (async (_url, init) => {
+      sentSmsBodies.push(String(init?.body || ''));
+      return new Response(JSON.stringify({ Code: 'OK', Message: 'OK' }), { status: 200 });
+    }) as typeof fetch,
+  });
+  try {
+    // 1. Express X-Powered-By header is disabled
+    const healthRes = await fetch(`${srv.baseUrl}/api/health`);
+    assert.equal(healthRes.status, 200);
+    assert.equal(healthRes.headers.get('x-powered-by'), null);
+
+    // 2. Unauthenticated math AI endpoints return 401
+    const mathQ = await fetch(`${srv.baseUrl}/api/ai/math-questions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(mathQ.status, 401);
+    const mathFb = await fetch(`${srv.baseUrl}/api/ai/math-feedback`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(mathFb.status, 401);
+
+    // 3. Register student and parent, bind them
+    const stuReg = await fetch(`${srv.baseUrl}/api/auth/phone/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone: '13700001111', password: 'PasswordOne1', displayName: 'S' }),
+    });
+    const stuUid = (await stuReg.json()).user.uid;
+    const oldStuCookie = extractSessionCookie(stuReg);
+
+    const parReg = await fetch(`${srv.baseUrl}/api/auth/phone/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone: '13700002222', password: 'ParentPass1', displayName: 'P' }),
+    });
+    const parCookie = extractSessionCookie(parReg);
+
+    const inv = await fetch(`${srv.baseUrl}/api/guardian/invites`, {
+      method: 'POST',
+      headers: { Cookie: parCookie },
+    }).then((r) => r.json());
+    await fetch(`${srv.baseUrl}/api/guardian/accept`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: oldStuCookie },
+      body: JSON.stringify({ code: inv.code }),
+    });
+
+    // 4. Issuing a second reset code invalidates the first one
+    const code1 = (
+      await fetch(`${srv.baseUrl}/api/guardian/students/${stuUid}/reset-code`, {
+        method: 'POST',
+        headers: { Cookie: parCookie },
+      }).then((r) => r.json())
+    ).code;
+    const code2 = (
+      await fetch(`${srv.baseUrl}/api/guardian/students/${stuUid}/reset-code`, {
+        method: 'POST',
+        headers: { Cookie: parCookie },
+      }).then((r) => r.json())
+    ).code;
+
+    const tryOldCode = await fetch(`${srv.baseUrl}/api/auth/phone/reset-password`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone: '13700001111', code: code1, newPassword: 'PasswordTwo2' }),
+    });
+    if (code1 !== code2) {
+      assert.equal(tryOldCode.status, 400);
+    }
+
+    // 5. Resetting with code2 revokes oldStuCookie and issues a valid new cookie
+    const resetOk = await fetch(`${srv.baseUrl}/api/auth/phone/reset-password`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone: '13700001111', code: code2, newPassword: 'PasswordTwo2' }),
+    });
+    assert.equal(resetOk.status, 200);
+    const afterResetCookie = extractSessionCookie(resetOk);
+
+    const oldMe = await fetch(`${srv.baseUrl}/api/auth/me`, {
+      headers: { Cookie: oldStuCookie },
+    }).then((r) => r.json());
+    assert.equal(oldMe.user, null);
+
+    const newMe = await fetch(`${srv.baseUrl}/api/auth/me`, {
+      headers: { Cookie: afterResetCookie },
+    }).then((r) => r.json());
+    assert.equal(newMe.user.uid, stuUid);
+
+    // 6. Self-service change-password revokes afterResetCookie and refreshes current cookie
+    const changeOk = await fetch(`${srv.baseUrl}/api/auth/phone/change-password`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: afterResetCookie },
+      body: JSON.stringify({ currentPassword: 'PasswordTwo2', newPassword: 'PasswordThree3' }),
+    });
+    assert.equal(changeOk.status, 200);
+    const afterChangeCookie = extractSessionCookie(changeOk);
+
+    const revokedMe = await fetch(`${srv.baseUrl}/api/auth/me`, {
+      headers: { Cookie: afterResetCookie },
+    }).then((r) => r.json());
+    assert.equal(revokedMe.user, null);
+
+    const freshMe = await fetch(`${srv.baseUrl}/api/auth/me`, {
+      headers: { Cookie: afterChangeCookie },
+    }).then((r) => r.json());
+    assert.equal(freshMe.user.uid, stuUid);
+
+    // 7. Guardian direct password reset revokes afterChangeCookie
+    const gReset = await fetch(`${srv.baseUrl}/api/guardian/students/${stuUid}/reset-password`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: parCookie },
+      body: JSON.stringify({ newPassword: 'PasswordFour4' }),
+    });
+    assert.equal(gReset.status, 200);
+    const revokedAfterGuardian = await fetch(`${srv.baseUrl}/api/auth/me`, {
+      headers: { Cookie: afterChangeCookie },
+    }).then((r) => r.json());
+    assert.equal(revokedAfterGuardian.user, null);
+
+    // 8. Daily SMS cap (5 per phone per 24h)
+    for (let i = 0; i < 5; i++) {
+      await srv.db.execute(`UPDATE password_reset_codes SET created_at = created_at - 70000`);
+      const s = await fetch(`${srv.baseUrl}/api/auth/phone/reset-code`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ phone: '13700001111' }),
+      });
+      assert.equal(s.status, 200);
+    }
+    await srv.db.execute(`UPDATE password_reset_codes SET created_at = created_at - 70000`);
+    const s6 = await fetch(`${srv.baseUrl}/api/auth/phone/reset-code`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone: '13700001111' }),
+    });
+    assert.equal(s6.status, 429);
+    assert.equal((await s6.json()).error, 'DAILY_SMS_LIMIT');
+    assert.equal(sentSmsBodies.length, 5);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('expired record cleanup and user/progress payload size limits', async () => {
+  const srv = await startTestServer();
+  try {
+    const devRes = await fetch(`${srv.baseUrl}/api/auth/dev-login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ role: 'student' }),
+    });
+    const cookie = extractSessionCookie(devRes);
+    const uid = (await devRes.json()).user.uid;
+
+    // 1. Oversized rewards (>64KB), mathgenius-profile (>64KB), and progress summary (>200KB) return 413
+    const big70k = 'x'.repeat(70 * 1024);
+    const rBig = await fetch(`${srv.baseUrl}/api/user/rewards`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ blob: big70k }),
+    });
+    assert.equal(rBig.status, 413);
+
+    const mBig = await fetch(`${srv.baseUrl}/api/user/mathgenius-profile`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ blob: big70k }),
+    });
+    assert.equal(mBig.status, 413);
+
+    const pBig = await fetch(`${srv.baseUrl}/api/progress/me`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ summary: { blob: 'y'.repeat(210 * 1024) } }),
+    });
+    assert.equal(pBig.status, 413);
+
+    // 2. cleanupExpiredRecords deletes stale rows while preserving recent/active ones
+    const now = Date.now();
+    const day = 24 * 60 * 60 * 1000;
+    await srv.db.execute(
+      `INSERT INTO wechat_qr_sessions (scene_id, status, user_id, expires_at, created_at, consumed_at)
+       VALUES ('old_qr', 'pending', NULL, $1, $2, NULL), ('fresh_qr', 'pending', NULL, $3, $4, NULL)`,
+      [now - 2 * day, now - 3 * day, now + 60_000, now]
+    );
+    await srv.db.execute(
+      `INSERT INTO guardian_invites (code, parent_user_id, parent_name, expires_at, used_by_student_id, created_at)
+       VALUES ('111111', $1, 'P', $2, NULL, $3), ('222222', $1, 'P', $4, NULL, $5)`,
+      [uid, now - 2 * day, now - 3 * day, now + 60_000, now]
+    );
+    await srv.db.execute(
+      `INSERT INTO password_reset_codes (id, user_id, phone, code_hash, channel, issued_by_user_id, attempts, max_attempts, expires_at, consumed_at, created_at)
+       VALUES ('old_prc', $1, '13800000000', 'h', 'sms', NULL, 0, 5, $2, $2, $2),
+              ('recent_sms', $1, '13800000000', 'h', 'sms', NULL, 0, 5, $3, $3, $3)`,
+      [uid, now - 8 * day, now - 2 * 60 * 60 * 1000]
+    );
+
+    const summary = await cleanupExpiredRecords(srv.db, now);
+    assert.deepEqual(summary, { qrSessions: 1, guardianInvites: 1, resetCodes: 1 });
+
+    assert.ok(await srv.db.queryOne(`SELECT scene_id FROM wechat_qr_sessions WHERE scene_id = 'fresh_qr'`));
+    assert.ok(await srv.db.queryOne(`SELECT code FROM guardian_invites WHERE code = '222222'`));
+    assert.ok(await srv.db.queryOne(`SELECT id FROM password_reset_codes WHERE id = 'recent_sms'`));
+  } finally {
+    await srv.close();
+  }
+});
+
+test('guardian webhook test endpoint validates URL, formats payloads, and handles upstream failure', async () => {
+  const captured: Array<{ url: string; body: Record<string, unknown> }> = [];
+  let shouldFail = false;
+
+  const srv = await startTestServer({
+    webhookFetch: (async (url, init) => {
+      captured.push({ url: String(url), body: JSON.parse(String(init?.body || '{}')) });
+      return new Response('ok', { status: shouldFail ? 500 : 200 });
+    }) as typeof fetch,
+  });
+  try {
+    // 1. Unauthenticated -> 401
+    const unauth = await fetch(`${srv.baseUrl}/api/guardian/notify-settings/test`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ channel: 'wecom', webhookUrl: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc' }),
+    });
+    assert.equal(unauth.status, 401);
+
+    const loginRes = await fetch(`${srv.baseUrl}/api/auth/dev-login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ role: 'parent' }),
+    });
+    const cookie = extractSessionCookie(loginRes);
+
+    // 2. Disallowed host -> 400
+    const badHost = await fetch(`${srv.baseUrl}/api/guardian/notify-settings/test`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ channel: 'wecom', webhookUrl: 'https://evil.example.com/hook' }),
+    });
+    assert.equal(badHost.status, 400);
+
+    // 3. Valid Feishu payload -> 200
+    const okFeishu = await fetch(`${srv.baseUrl}/api/guardian/notify-settings/test`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ channel: 'feishu', webhookUrl: 'https://open.feishu.cn/open-apis/bot/v2/hook/test' }),
+    });
+    assert.equal(okFeishu.status, 200);
+    assert.equal(captured[0].body.msg_type, 'text');
+
+    // 4. Valid WeCom payload -> 200
+    const okWecom = await fetch(`${srv.baseUrl}/api/guardian/notify-settings/test`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ channel: 'wecom', webhookUrl: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc' }),
+    });
+    assert.equal(okWecom.status, 200);
+    assert.equal(captured[1].body.msgtype, 'text');
+
+    // 5. Upstream failure -> 502
+    shouldFail = true;
+    const failRes = await fetch(`${srv.baseUrl}/api/guardian/notify-settings/test`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ channel: 'dingtalk', webhookUrl: 'https://oapi.dingtalk.com/robot/send?access_token=xyz' }),
+    });
+    assert.equal(failRes.status, 502);
+    assert.equal((await failRes.json()).error, 'WEBHOOK_TEST_FAILED');
   } finally {
     await srv.close();
   }

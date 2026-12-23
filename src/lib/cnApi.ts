@@ -177,6 +177,13 @@ export const cnApi = {
       body: JSON.stringify({ channel, webhookUrl }),
     }),
 
+  testNotifyWebhook: (channel: 'wecom' | 'dingtalk' | 'feishu', webhookUrl: string) =>
+    apiFetch<{ ok: boolean }>('/api/guardian/notify-settings/test', {
+      method: 'POST',
+      body: JSON.stringify({ channel, webhookUrl }),
+      timeoutMs: 12000,
+    }),
+
   issueStudentResetCode: (studentUid: string) =>
     apiFetch<{ code: string; expiresAt: number; studentPhoneMasked: string }>(
       `/api/guardian/students/${encodeURIComponent(studentUid)}/reset-code`,

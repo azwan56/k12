@@ -52,11 +52,12 @@ const practiceSchema = z.object({
 
 export function createAiRouter(qwenService: QwenService): Router {
   const router = Router();
-  const aiLimiter = createRateLimiter({ windowMs: 10 * 60 * 1000, max: 40 });
+  const generationLimiter = createRateLimiter({ windowMs: 10 * 60 * 1000, max: 25 });
+  const feedbackLimiter = createRateLimiter({ windowMs: 10 * 60 * 1000, max: 40 });
 
-  router.use(aiLimiter);
+  router.use(requireAuth);
 
-  router.post('/math-questions', async (req, res) => {
+  router.post('/math-questions', generationLimiter, async (req, res) => {
     const parsed = mathQuestionsSchema.safeParse(req.body || {});
     if (!parsed.success) {
       res.status(400).json({ error: 'INVALID_PARAMS' });
@@ -71,7 +72,7 @@ export function createAiRouter(qwenService: QwenService): Router {
     }
   });
 
-  router.post('/math-feedback', async (req, res) => {
+  router.post('/math-feedback', feedbackLimiter, async (req, res) => {
     const parsed = mathFeedbackSchema.safeParse(req.body || {});
     if (!parsed.success) {
       res.status(400).json({ error: 'INVALID_PARAMS' });
@@ -86,7 +87,7 @@ export function createAiRouter(qwenService: QwenService): Router {
     }
   });
 
-  router.post('/wordsmith-batch', requireAuth, async (req, res) => {
+  router.post('/wordsmith-batch', generationLimiter, async (req, res) => {
     const parsed = wordsmithBatchSchema.safeParse(req.body || {});
     if (!parsed.success) {
       res.status(400).json({ error: 'INVALID_PARAMS' });
@@ -101,7 +102,7 @@ export function createAiRouter(qwenService: QwenService): Router {
     }
   });
 
-  router.post('/wordsmith-evaluate', requireAuth, async (req, res) => {
+  router.post('/wordsmith-evaluate', feedbackLimiter, async (req, res) => {
     const parsed = wordsmithEvalSchema.safeParse(req.body || {});
     if (!parsed.success) {
       res.status(400).json({ error: 'INVALID_PARAMS' });
@@ -116,7 +117,7 @@ export function createAiRouter(qwenService: QwenService): Router {
     }
   });
 
-  router.post('/practice-questions', requireAuth, async (req, res) => {
+  router.post('/practice-questions', generationLimiter, async (req, res) => {
     const parsed = practiceSchema.safeParse(req.body || {});
     if (!parsed.success) {
       res.status(400).json({ error: 'INVALID_PARAMS' });

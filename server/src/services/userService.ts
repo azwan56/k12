@@ -183,6 +183,21 @@ export function hashPassword(password: string): string {
   return `${salt}:${derived}`;
 }
 
+function scryptAsync(password: string, salt: string, keylen: number): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    crypto.scrypt(password, salt, keylen, (err, derivedKey) => {
+      if (err) reject(err);
+      else resolve(derivedKey);
+    });
+  });
+}
+
+export async function hashPasswordAsync(password: string): Promise<string> {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = (await scryptAsync(password, salt, 64)).toString('hex');
+  return `${salt}:${derived}`;
+}
+
 export function verifyPassword(password: string, stored: string): boolean {
   const parts = stored.split(':');
   if (parts.length !== 2) return false;
@@ -191,6 +206,21 @@ export function verifyPassword(password: string, stored: string): boolean {
   try {
     const expected = Buffer.from(keyHex, 'hex');
     const actual = crypto.scryptSync(password, salt, 64);
+    if (expected.length !== actual.length) return false;
+    return crypto.timingSafeEqual(expected, actual);
+  } catch {
+    return false;
+  }
+}
+
+export async function verifyPasswordAsync(password: string, stored: string): Promise<boolean> {
+  const parts = stored.split(':');
+  if (parts.length !== 2) return false;
+  const [salt, keyHex] = parts;
+  if (!salt || !keyHex) return false;
+  try {
+    const expected = Buffer.from(keyHex, 'hex');
+    const actual = await scryptAsync(password, salt, 64);
     if (expected.length !== actual.length) return false;
     return crypto.timingSafeEqual(expected, actual);
   } catch {
@@ -209,6 +239,7 @@ export async function registerPhoneUser(
 ): Promise<UserRow> {
   const phone = params.phone.trim();
   const now = Date.now();
+  const passwordHash = await hashPasswordAsync(params.password);
 
   return db.transaction(async (tx: DbQueryRunner) => {
     const existingIdentity = await tx.queryOne<{ user_id: string }>(
@@ -231,7 +262,6 @@ export async function registerPhoneUser(
       grade,
       updatedAt: now,
     };
-    const passwordHash = hashPassword(params.password);
 
     await tx.execute(
       `INSERT INTO users (
@@ -248,7 +278,7 @@ export async function registerPhoneUser(
         `id_${crypto.randomUUID()}`,
         userId,
         phone,
-        JSON.stringify({ passwordHash, phoneMasked: masked }),
+        JSON.stringify({ passwordHash, phoneMasked: masked, pwdVersion: 0 }),
         now,
       ]
     );
@@ -269,11 +299,22 @@ export async function authenticatePhoneUser(
   if (!identity) return null;
 
   const meta = safeJsonParse<{ passwordHash?: string }>(identity.meta_json, {});
-  if (!meta.passwordHash || !verifyPassword(params.password, meta.passwordHash)) {
+  if (!meta.passwordHash || !(await verifyPasswordAsync(params.password, meta.passwordHash))) {
     return null;
   }
 
   return db.queryOne<UserRow>(`SELECT * FROM users WHERE id = $1`, [identity.user_id]);
+}
+
+export async function getPhonePasswordVersion(db: DbClient, userId: string): Promise<number> {
+  const identity = await db.queryOne<{ meta_json: string }>(
+    `SELECT meta_json FROM user_identities WHERE user_id = $1 AND provider = 'phone_password' LIMIT 1`,
+    [userId]
+  );
+  const meta = safeJsonParse<{ pwdVersion?: unknown }>(identity?.meta_json, {});
+  return typeof meta.pwdVersion === 'number' && Number.isFinite(meta.pwdVersion)
+    ? Math.floor(meta.pwdVersion)
+    : 0;
 }
 
 export async function getUserMaskedPhone(db: DbClient, userId: string): Promise<string | null> {
@@ -341,16 +382,23 @@ export async function findPhoneIdentityByUserId(
 async function applyPhonePasswordUpdateTx(
   tx: DbQueryRunner,
   params: { userId: string; newPassword: string; now: number }
-): Promise<{ maskedPhone: string } | null> {
+): Promise<{ maskedPhone: string; pwdVersion: number } | null> {
   const identity = await findPhoneIdentityByUserId(tx, params.userId);
   if (!identity) return null;
 
   const masked = maskPhoneNumber(identity.identifier);
   const prevMeta = safeJsonParse<Record<string, unknown>>(identity.meta_json, {});
+  const prevVersion =
+    typeof prevMeta.pwdVersion === 'number' && Number.isFinite(prevMeta.pwdVersion)
+      ? Math.floor(prevMeta.pwdVersion)
+      : 0;
+  const nextPwdVersion = prevVersion + 1;
+  const passwordHash = await hashPasswordAsync(params.newPassword);
   const nextMeta = {
     ...prevMeta,
-    passwordHash: hashPassword(params.newPassword),
+    passwordHash,
     phoneMasked: masked,
+    pwdVersion: nextPwdVersion,
     passwordUpdatedAt: params.now,
   };
 
@@ -364,13 +412,13 @@ async function applyPhonePasswordUpdateTx(
     [params.now, params.userId]
   );
 
-  return { maskedPhone: masked };
+  return { maskedPhone: masked, pwdVersion: nextPwdVersion };
 }
 
 export async function updatePhoneUserPassword(
   db: DbClient,
   params: { userId: string; newPassword: string }
-): Promise<{ maskedPhone: string } | null> {
+): Promise<{ maskedPhone: string; pwdVersion: number } | null> {
   const now = Date.now();
   return db.transaction((tx) =>
     applyPhonePasswordUpdateTx(tx, {
@@ -399,22 +447,30 @@ export async function createPasswordResetCode(
   const id = `prc_${crypto.randomUUID()}`;
   const codeHash = hashResetCode(params.secret, cleanPhone, code);
 
-  await db.execute(
-    `INSERT INTO password_reset_codes (
-      id, user_id, phone, code_hash, channel, issued_by_user_id,
-      attempts, max_attempts, expires_at, consumed_at, created_at
-    ) VALUES ($1, $2, $3, $4, $5, $6, 0, 5, $7, NULL, $8)`,
-    [
-      id,
-      params.userId,
-      cleanPhone,
-      codeHash,
-      params.channel,
-      params.issuedByUserId ?? null,
-      expiresAt,
-      now,
-    ]
-  );
+  await db.transaction(async (tx) => {
+    // Invalidate any previously issued unconsumed reset codes so only one code is active at a time.
+    await tx.execute(
+      `UPDATE password_reset_codes SET consumed_at = $1 WHERE user_id = $2 AND consumed_at IS NULL`,
+      [now, params.userId]
+    );
+
+    await tx.execute(
+      `INSERT INTO password_reset_codes (
+        id, user_id, phone, code_hash, channel, issued_by_user_id,
+        attempts, max_attempts, expires_at, consumed_at, created_at
+      ) VALUES ($1, $2, $3, $4, $5, $6, 0, 5, $7, NULL, $8)`,
+      [
+        id,
+        params.userId,
+        cleanPhone,
+        codeHash,
+        params.channel,
+        params.issuedByUserId ?? null,
+        expiresAt,
+        now,
+      ]
+    );
+  });
 
   return { id, code, expiresAt };
 }
@@ -423,7 +479,7 @@ export async function verifyAndResetPhonePassword(
   db: DbClient,
   params: { secret: string; phone: string; code: string; newPassword: string }
 ): Promise<
-  | { ok: true; user: UserRow; maskedPhone: string }
+  | { ok: true; user: UserRow; maskedPhone: string; pwdVersion: number }
   | { ok: false; reason: 'INVALID_OR_EXPIRED' | 'TOO_MANY_ATTEMPTS' }
 > {
   const cleanPhone = params.phone.trim();
@@ -448,7 +504,7 @@ export async function verifyAndResetPhonePassword(
        FROM password_reset_codes
        WHERE phone = $1 AND consumed_at IS NULL AND expires_at > $2
        ORDER BY created_at DESC
-       LIMIT 3`,
+       LIMIT 1`,
       [cleanPhone, now]
     );
 
@@ -491,6 +547,6 @@ export async function verifyAndResetPhonePassword(
       return { ok: false, reason: 'INVALID_OR_EXPIRED' };
     }
 
-    return { ok: true, user, maskedPhone: updated.maskedPhone };
+    return { ok: true, user, maskedPhone: updated.maskedPhone, pwdVersion: updated.pwdVersion };
   });
 }

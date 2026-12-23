@@ -14,6 +14,8 @@ const profileSchema = z.object({
 const rewardsSchema = z.record(z.unknown());
 const mathProfileSchema = z.record(z.unknown());
 
+const MAX_USER_BLOB_BYTES = 64 * 1024;
+
 export function createUserRouter(db: DbClient): Router {
   const router = Router();
   router.use(requireAuth);
@@ -75,10 +77,15 @@ export function createUserRouter(db: DbClient): Router {
       res.status(400).json({ error: 'INVALID_REWARDS' });
       return;
     }
+    const serialized = JSON.stringify(parsed.data);
+    if (Buffer.byteLength(serialized, 'utf8') > MAX_USER_BLOB_BYTES) {
+      res.status(413).json({ error: 'PAYLOAD_TOO_LARGE', message: '奖励数据超出大小限制' });
+      return;
+    }
     const userId = req.authUser!.id;
     const now = Date.now();
     await db.execute(`UPDATE users SET rewards_json = $1, updated_at = $2 WHERE id = $3`, [
-      JSON.stringify(parsed.data),
+      serialized,
       now,
       userId,
     ]);
@@ -91,10 +98,15 @@ export function createUserRouter(db: DbClient): Router {
       res.status(400).json({ error: 'INVALID_MATH_PROFILE' });
       return;
     }
+    const serialized = JSON.stringify(parsed.data);
+    if (Buffer.byteLength(serialized, 'utf8') > MAX_USER_BLOB_BYTES) {
+      res.status(413).json({ error: 'PAYLOAD_TOO_LARGE', message: '数学档案超出大小限制' });
+      return;
+    }
     const userId = req.authUser!.id;
     const now = Date.now();
     await db.execute(`UPDATE users SET mathgenius_profile_json = $1, updated_at = $2 WHERE id = $3`, [
-      JSON.stringify(parsed.data),
+      serialized,
       now,
       userId,
     ]);

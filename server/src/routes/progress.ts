@@ -66,13 +66,24 @@ async function notifyParentsOnActivityComplete(params: {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(body),
-        }).catch(() => {});
+          signal: AbortSignal.timeout(8_000),
+        })
+          .then((resp) => {
+            if (!resp.ok) {
+              console.warn(`[progress] webhook notify returned HTTP ${resp.status} for parent=${p.parent_user_id}`);
+            }
+          })
+          .catch((err) => {
+            console.warn(`[progress] webhook notify failed for parent=${p.parent_user_id}:`, err);
+          });
       }
     }
   } catch (err) {
     console.warn('[progress] parent notification failed:', err);
   }
 }
+
+const MAX_PROGRESS_SUMMARY_BYTES = 200 * 1024;
 
 export function createProgressRouter(deps: {
   db: DbClient;
@@ -97,13 +108,18 @@ export function createProgressRouter(deps: {
       res.status(400).json({ error: 'INVALID_SUMMARY' });
       return;
     }
-    const now = Date.now();
     const uid = req.authUser!.id;
+    const serialized = JSON.stringify({ ...summary, studentUid: uid, studentEmail: req.authUser!.internalEmail });
+    if (Buffer.byteLength(serialized, 'utf8') > MAX_PROGRESS_SUMMARY_BYTES) {
+      res.status(413).json({ error: 'PAYLOAD_TOO_LARGE', message: '学习进度快照超出大小限制' });
+      return;
+    }
+    const now = Date.now();
     await db.execute(
       `INSERT INTO student_progress (student_user_id, summary_json, updated_at)
        VALUES ($1, $2, $3)
        ON CONFLICT (student_user_id) DO UPDATE SET summary_json = EXCLUDED.summary_json, updated_at = EXCLUDED.updated_at`,
-      [uid, JSON.stringify({ ...summary, studentUid: uid, studentEmail: req.authUser!.internalEmail }), now]
+      [uid, serialized, now]
     );
     res.json({ ok: true });
   });

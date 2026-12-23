@@ -65,6 +65,7 @@ export default function DailyMistakesPage() {
         extraLocalMistakes={localMistakes}
         heading="错题复盘清单"
         showAbortedAlert={false}
+        reviewStorageUid={user?.uid ?? 'guest'}
       />
     </>
   );

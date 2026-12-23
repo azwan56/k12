@@ -17,6 +17,7 @@ import {
   createPasswordResetCode,
   findPhoneIdentityByPhone,
   findPhoneIdentityByUserId,
+  getPhonePasswordVersion,
   getUserMaskedPhone,
   maskPhoneNumber,
   registerPhoneUser,
@@ -25,7 +26,7 @@ import {
   upsertDevUser,
   upsertWeChatUser,
   verifyAndResetPhonePassword,
-  verifyPassword,
+  verifyPasswordAsync,
   type UserRow,
 } from '../services/userService.js';
 import type { WeChatService } from '../services/wechatService.js';
@@ -72,6 +73,14 @@ export function createAuthRouter(deps: {
   const router = Router();
   const qrLimiter = createRateLimiter({ windowMs: 10 * 60 * 1000, max: 30 });
   const phoneLimiter = createRateLimiter({ windowMs: 10 * 60 * 1000, max: 25 });
+  const phoneLoginAccountLimiter = createRateLimiter({
+    windowMs: 10 * 60 * 1000,
+    max: 10,
+    keyFn: (req) => {
+      const raw = typeof req.body?.phone === 'string' ? req.body.phone.trim() : '';
+      return raw ? `login:${raw}` : `login-ip:${req.ip || 'anon'}`;
+    },
+  });
   const resetCodeLimiter = createRateLimiter({ windowMs: 10 * 60 * 1000, max: 10 });
   const resetPwdLimiter = createRateLimiter({ windowMs: 10 * 60 * 1000, max: 15 });
 
@@ -106,7 +115,7 @@ export function createAuthRouter(deps: {
 
     try {
       const user = await registerPhoneUser(db, parsed.data);
-      const token = signSessionToken({ sub: user.id, provider: 'phone' }, config);
+      const token = signSessionToken({ sub: user.id, provider: 'phone', pv: 0 }, config);
       setSessionCookie(res, token, config);
       res.json({ user: formatClientUser(user, maskPhoneNumber(parsed.data.phone)) });
     } catch (err) {
@@ -124,7 +133,7 @@ export function createAuthRouter(deps: {
     password: z.string().min(1, '请输入密码').max(64),
   });
 
-  router.post('/phone/login', phoneLimiter, async (req, res) => {
+  router.post('/phone/login', phoneLimiter, phoneLoginAccountLimiter, async (req, res) => {
     const parsed = phoneLoginSchema.safeParse(req.body || {});
     if (!parsed.success) {
       const firstIssue = parsed.error.issues[0]?.message || '请输入合法的手机号与密码';
@@ -138,7 +147,8 @@ export function createAuthRouter(deps: {
       return;
     }
 
-    const token = signSessionToken({ sub: user.id, provider: 'phone' }, config);
+    const pwdVersion = await getPhonePasswordVersion(db, user.id);
+    const token = signSessionToken({ sub: user.id, provider: 'phone', pv: pwdVersion }, config);
     setSessionCookie(res, token, config);
     res.json({ user: formatClientUser(user, maskPhoneNumber(parsed.data.phone)) });
   });
@@ -185,6 +195,20 @@ export function createAuthRouter(deps: {
         error: 'COOLDOWN_ACTIVE',
         retryAfterSec,
         message: `发送过于频繁，请 ${retryAfterSec} 秒后再试`,
+      });
+      return;
+    }
+
+    const dayAgo = now - 24 * 60 * 60 * 1000;
+    const dailyRow = await db.queryOne<{ cnt: number | string }>(
+      `SELECT COUNT(*) AS cnt FROM password_reset_codes
+       WHERE phone = $1 AND channel = 'sms' AND created_at > $2`,
+      [cleanPhone, dayAgo]
+    );
+    if (Number(dailyRow?.cnt || 0) >= 5) {
+      res.status(429).json({
+        error: 'DAILY_SMS_LIMIT',
+        message: '今日短信验证码发送次数已达上限，请明天再试或联系已绑定家长在督学看板协助重置',
       });
       return;
     }
@@ -245,7 +269,10 @@ export function createAuthRouter(deps: {
       return;
     }
 
-    const token = signSessionToken({ sub: result.user.id, provider: 'phone' }, config);
+    const token = signSessionToken(
+      { sub: result.user.id, provider: 'phone', pv: result.pwdVersion },
+      config
+    );
     setSessionCookie(res, token, config);
     res.json({ ok: true, user: formatClientUser(result.user, result.maskedPhone) });
   });
@@ -272,15 +299,22 @@ export function createAuthRouter(deps: {
     }
 
     const meta = safeJsonParse<{ passwordHash?: string }>(identity.meta_json, {});
-    if (!meta.passwordHash || !verifyPassword(parsed.data.currentPassword, meta.passwordHash)) {
+    if (!meta.passwordHash || !(await verifyPasswordAsync(parsed.data.currentPassword, meta.passwordHash))) {
       res.status(401).json({ error: 'INVALID_CURRENT_PASSWORD', message: '当前密码不正确' });
       return;
     }
 
-    await updatePhoneUserPassword(db, {
+    const updated = await updatePhoneUserPassword(db, {
       userId: req.authUser!.id,
       newPassword: parsed.data.newPassword,
     });
+    if (updated) {
+      const token = signSessionToken(
+        { sub: req.authUser!.id, provider: 'phone', pv: updated.pwdVersion },
+        config
+      );
+      setSessionCookie(res, token, config);
+    }
     res.json({ ok: true });
   });
 

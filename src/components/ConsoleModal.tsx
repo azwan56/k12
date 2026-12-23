@@ -52,6 +52,8 @@ const ConsoleModal: React.FC<ConsoleModalProps> = ({ isOpen, onClose, isDarkMode
     const [newWishTitle, setNewWishTitle] = useState('');
     const [newWishCost, setNewWishCost] = useState('100');
     const [cnChannel, setCnChannel] = useState<'wechat_tpl' | 'wecom' | 'dingtalk' | 'feishu'>('wechat_tpl');
+    const [testBusy, setTestBusy] = useState(false);
+    const [testMsg, setTestMsg] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
     const [inviteInfo, setInviteInfo] = useState<{ code: string; expiresAt: number } | null>(null);
     const [inviteBusy, setInviteBusy] = useState(false);
     const [copiedInvite, setCopiedInvite] = useState(false);
@@ -628,20 +630,52 @@ const ConsoleModal: React.FC<ConsoleModalProps> = ({ isOpen, onClose, isDarkMode
                                                     className="w-full px-4 py-2.5 rounded-lg border bg-white border-zinc-200 text-zinc-900 placeholder-zinc-400 outline-none focus:ring-2 focus:ring-emerald-500"
                                                 />
                                             )}
-                                            <button
-                                                type="button"
-                                                onClick={handleSave}
-                                                disabled={isSaving}
-                                                className="px-5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-medium rounded-lg transition-colors inline-flex items-center gap-2 disabled:opacity-50"
-                                            >
-                                                {isSaving ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
-                                                {isSaving ? '保存中...' : '保存通知设置'}
-                                            </button>
+                                            <div className="flex flex-wrap items-center gap-2.5">
+                                                <button
+                                                    type="button"
+                                                    onClick={handleSave}
+                                                    disabled={isSaving}
+                                                    className="px-5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-medium rounded-lg transition-colors inline-flex items-center gap-2 disabled:opacity-50"
+                                                >
+                                                    {isSaving ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
+                                                    {isSaving ? '保存中...' : '保存通知设置'}
+                                                </button>
+                                                {cnChannel !== 'wechat_tpl' && (
+                                                    <button
+                                                        type="button"
+                                                        disabled={testBusy || !webhookUrl.trim()}
+                                                        onClick={async () => {
+                                                            setTestBusy(true);
+                                                            setTestMsg(null);
+                                                            try {
+                                                                await cnApi.testNotifyWebhook(cnChannel, webhookUrl.trim());
+                                                                setTestMsg({ kind: 'ok', text: '测试消息已发送，请查看群聊确认！' });
+                                                            } catch (err) {
+                                                                setTestMsg({
+                                                                    kind: 'err',
+                                                                    text: err instanceof Error ? err.message : '测试发送失败，请检查地址后重试',
+                                                                });
+                                                            } finally {
+                                                                setTestBusy(false);
+                                                            }
+                                                        }}
+                                                        className="px-4 py-2 bg-white hover:bg-emerald-50 text-emerald-700 border border-emerald-300 font-medium rounded-lg transition-colors inline-flex items-center gap-2 disabled:opacity-50 text-sm"
+                                                    >
+                                                        {testBusy ? <Loader2 className="w-4 h-4 animate-spin" /> : <MessageSquare className="w-4 h-4" />}
+                                                        {testBusy ? '发送中...' : '发送测试消息'}
+                                                    </button>
+                                                )}
+                                            </div>
                                             {saveStatus === 'success' && (
                                                 <p className="text-emerald-600 text-sm">通知设置已保存！</p>
                                             )}
                                             {saveStatus === 'invalid_webhook' && (
                                                 <p className="text-rose-600 text-sm">仅支持企业微信、钉钉或飞书的合法 HTTPS Webhook 地址。</p>
+                                            )}
+                                            {testMsg && (
+                                                <p className={`text-sm font-medium ${testMsg.kind === 'ok' ? 'text-emerald-600' : 'text-rose-600'}`}>
+                                                    {testMsg.text}
+                                                </p>
                                             )}
                                         </div>
                                     </div>

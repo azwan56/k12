@@ -1,11 +1,16 @@
-import React, { useMemo, useState } from 'react';
-import { AlertTriangle, BookX, Check, ClipboardCopy } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { AlertTriangle, BookX, Check, ClipboardCopy, RotateCcw } from 'lucide-react';
 import { SUBJECTS, SubjectId } from '../data/k12Subjects';
 import {
   type DailyMistakeEntry,
+  type MistakeReviewAction,
+  type MistakeReviewRecord,
   type MistakeSubjectFilter,
   collectDailyMistakes,
   formatMistakesAsMarkdown,
+  isMistakeDueForReview,
+  loadMistakeReviews,
+  saveMistakeReview,
 } from './dailyMistakes';
 import { getLocalDateStr } from './rewards';
 import type { StudentActivityRecord } from './studentProgress';
@@ -17,6 +22,7 @@ interface Props {
   extraLocalMistakes?: readonly DailyMistakeEntry[];
   heading?: string;
   showAbortedAlert?: boolean;
+  reviewStorageUid?: string | null;
 }
 
 function formatTimeOnly(ts: number): string {
@@ -51,18 +57,53 @@ function getSubjectBadgeMeta(subjectId: SubjectId, isAdventure: boolean): {
   };
 }
 
+function formatReviewBadge(record: MistakeReviewRecord | undefined, nowMs: number): {
+  label: string;
+  cls: string;
+} {
+  if (!record || record.status === 'pending') {
+    return { label: '待复习', cls: 'bg-rose-100 text-rose-900 border-rose-300' };
+  }
+  if (record.status === 'mastered') {
+    return { label: '✅ 已掌握', cls: 'bg-emerald-100 text-emerald-900 border-emerald-400' };
+  }
+  if (record.nextReviewAt !== null && record.nextReviewAt <= nowMs) {
+    return { label: `待再复习（第 ${record.reviewCount + 1} 次）`, cls: 'bg-amber-100 text-amber-950 border-amber-400' };
+  }
+  const nextDate = record.nextReviewAt ? getLocalDateStr(new Date(record.nextReviewAt)) : '';
+  return {
+    label: `复习中 · 下次 ${nextDate}`,
+    cls: 'bg-sky-100 text-sky-900 border-sky-300',
+  };
+}
+
 export default function DailyMistakesPanel({
   activities,
   studentName,
   extraLocalMistakes,
   heading = '今日错题本',
   showAbortedAlert = true,
+  reviewStorageUid,
 }: Props) {
   const todayKey = getLocalDateStr();
   const [rangeMode, setRangeMode] = useState<'date' | 'last7days'>('date');
   const [selectedDate, setSelectedDate] = useState<string>(todayKey);
   const [subjectFilter, setSubjectFilter] = useState<MistakeSubjectFilter>('all');
+  const [reviewFilter, setReviewFilter] = useState<'all' | 'due' | 'mastered'>('all');
   const [copied, setCopied] = useState(false);
+
+  const storageKeyUid = reviewStorageUid ?? (studentName || 'guest');
+  const [reviews, setReviews] = useState<Record<string, MistakeReviewRecord>>(() =>
+    loadMistakeReviews(storageKeyUid)
+  );
+
+  useEffect(() => {
+    setReviews(loadMistakeReviews(storageKeyUid));
+  }, [storageKeyUid]);
+
+  const handleReviewAction = (mistakeKey: string, action: MistakeReviewAction) => {
+    setReviews(saveMistakeReview(storageKeyUid, mistakeKey, action));
+  };
 
   const collection = useMemo(
     () =>
@@ -74,6 +115,25 @@ export default function DailyMistakesPanel({
       }),
     [activities, rangeMode, selectedDate, subjectFilter, extraLocalMistakes]
   );
+
+  const nowMs = Date.now();
+  const dueCount = useMemo(
+    () => collection.mistakes.filter((m) => isMistakeDueForReview(reviews[m.key], nowMs)).length,
+    [collection.mistakes, reviews, nowMs]
+  );
+  const masteredCount = useMemo(
+    () => collection.mistakes.filter((m) => reviews[m.key]?.status === 'mastered').length,
+    [collection.mistakes, reviews]
+  );
+  const visibleMistakes = useMemo(() => {
+    if (reviewFilter === 'due') {
+      return collection.mistakes.filter((m) => isMistakeDueForReview(reviews[m.key], nowMs));
+    }
+    if (reviewFilter === 'mastered') {
+      return collection.mistakes.filter((m) => reviews[m.key]?.status === 'mastered');
+    }
+    return collection.mistakes;
+  }, [collection.mistakes, reviews, reviewFilter, nowMs]);
 
   const rangeLabel =
     rangeMode === 'last7days'
@@ -105,7 +165,7 @@ export default function DailyMistakesPanel({
             </span>
           </h2>
           <p className="text-xs sm:text-sm font-bold text-slate-600 mt-1">
-            作答即实时收集当日每一道做错的题（含做错后中途退出的测试），便于当天集中订正复盘
+            作答即实时收集当日每一道做错的题（含做错后中途退出的测试），支持按 1 / 3 / 7 天间隔标记复习进度
           </p>
         </div>
 
@@ -134,6 +194,12 @@ export default function DailyMistakesPanel({
         <span className="px-3 py-1 rounded-full border-2 border-ink bg-rose-200 text-xs font-black text-rose-950">
           收集错题 {collection.uniqueWrongCount} 道（累计错答 {collection.totalWrongInstances} 次）
         </span>
+        <span className="px-3 py-1 rounded-full border-2 border-ink bg-amber-100 text-xs font-black text-amber-950">
+          待复习 {dueCount} 道
+        </span>
+        <span className="px-3 py-1 rounded-full border-2 border-ink bg-emerald-100 text-xs font-black text-emerald-950">
+          已掌握 {masteredCount} 道
+        </span>
         {showAbortedAlert && collection.abortedSessionCount > 0 && (
           <span className="inline-flex items-center gap-1 px-3 py-1 rounded-full border-2 border-ink bg-amber-200 text-xs font-black text-amber-950">
             <AlertTriangle className="w-3.5 h-3.5 text-rose-700 shrink-0" aria-hidden="true" />
@@ -142,7 +208,7 @@ export default function DailyMistakesPanel({
         )}
       </div>
 
-      {/* Date Range & Subject Filters */}
+      {/* Date Range, Review Status & Subject Filters */}
       <div className="flex flex-wrap items-center gap-2 mt-4">
         <button
           type="button"
@@ -190,6 +256,26 @@ export default function DailyMistakesPanel({
             </select>
           </label>
         )}
+
+        <div className="inline-flex items-center gap-1 ml-auto">
+          {([
+            ['all', '全部状态'],
+            ['due', `待复习 (${dueCount})`],
+            ['mastered', `已掌握 (${masteredCount})`],
+          ] as const).map(([val, label]) => (
+            <button
+              key={val}
+              type="button"
+              aria-pressed={reviewFilter === val}
+              onClick={() => setReviewFilter(val)}
+              className={`px-2.5 py-1 rounded-full border-2 border-ink text-xs font-black transition-colors ${
+                reviewFilter === val ? 'bg-sky-300' : 'bg-white hover:bg-sky-50'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
       </div>
 
       <div role="group" aria-label="按学科筛选错题" className="flex flex-wrap gap-1.5 mt-2.5">
@@ -232,14 +318,18 @@ export default function DailyMistakesPanel({
       </div>
 
       {/* Mistakes List */}
-      {collection.mistakes.length === 0 ? (
+      {visibleMistakes.length === 0 ? (
         <div className="mt-4 rounded-2xl border-2 border-dashed border-emerald-400 bg-emerald-50/80 p-5 text-center font-bold text-emerald-900">
-          🎉 {rangeLabel} 暂未收集到错题，继续保持认真作答！
+          {collection.mistakes.length === 0
+            ? `🎉 ${rangeLabel} 暂未收集到错题，继续保持认真作答！`
+            : '✨ 当前筛选状态下暂无错题，可以切换状态查看全部。'}
         </div>
       ) : (
         <ul className="mt-4 space-y-3">
-          {collection.mistakes.map((m, idx) => {
+          {visibleMistakes.map((m, idx) => {
             const subjMeta = getSubjectBadgeMeta(m.subjectId, m.activityType === 'humanity');
+            const revRecord = reviews[m.key];
+            const revBadge = formatReviewBadge(revRecord, nowMs);
             return (
               <li key={m.key} className="rounded-2xl border-2 border-ink bg-white p-4 space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -251,6 +341,11 @@ export default function DailyMistakesPanel({
                       className={`text-[11px] px-2 py-0.5 rounded-full border border-ink font-black ${subjMeta.badgeClass}`}
                     >
                       {subjMeta.emoji} {subjMeta.label}
+                    </span>
+                    <span
+                      className={`text-[11px] px-2 py-0.5 rounded-full border font-black ${revBadge.cls}`}
+                    >
+                      {revBadge.label}
                     </span>
                     {m.category && (
                       <span className="text-[11px] px-2 py-0.5 rounded-full border border-slate-300 bg-slate-50 font-bold text-slate-700">
@@ -303,6 +398,37 @@ export default function DailyMistakesPanel({
                     )}
                   </div>
                 )}
+
+                <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                  {revRecord?.status !== 'mastered' && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => handleReviewAction(m.key, 'reviewed')}
+                        className="px-2.5 py-1 rounded-full border-2 border-ink bg-sky-100 hover:bg-sky-200 text-[11px] font-black"
+                      >
+                        已复习（+{(revRecord?.reviewCount ?? 0) === 0 ? 1 : (revRecord?.reviewCount ?? 0) === 1 ? 3 : 7}天）
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleReviewAction(m.key, 'mastered')}
+                        className="px-2.5 py-1 rounded-full border-2 border-ink bg-emerald-200 hover:bg-emerald-300 text-[11px] font-black"
+                      >
+                        标记已掌握
+                      </button>
+                    </>
+                  )}
+                  {revRecord && revRecord.status !== 'pending' && (
+                    <button
+                      type="button"
+                      onClick={() => handleReviewAction(m.key, 'reset')}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full border border-slate-300 bg-slate-50 hover:bg-slate-100 text-[11px] font-bold text-slate-600"
+                    >
+                      <RotateCcw className="w-3 h-3" aria-hidden="true" />
+                      重置状态
+                    </button>
+                  )}
+                </div>
               </li>
             );
           })}

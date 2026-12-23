@@ -13,6 +13,7 @@ import {
   updatePhoneUserPassword,
   type UserRow,
 } from '../services/userService.js';
+import type { FetchLike } from '../services/wechatService.js';
 
 interface GuardianLinkRow {
   id: string;
@@ -64,10 +65,15 @@ export function isValidCnWebhookUrl(candidate: string): boolean {
   }
 }
 
-export function createGuardianRouter(db: DbClient, config: ServerConfig): Router {
+export function createGuardianRouter(
+  db: DbClient,
+  config: ServerConfig,
+  webhookFetch: FetchLike = fetch
+): Router {
   const router = Router();
   router.use(requireAuth);
   const resetLimiter = createRateLimiter({ windowMs: 10 * 60 * 1000, max: 15 });
+  const webhookTestLimiter = createRateLimiter({ windowMs: 10 * 60 * 1000, max: 10 });
 
   router.get('/students', async (req, res) => {
     const rows = await db.query<GuardianLinkRow>(
@@ -274,6 +280,59 @@ export function createGuardianRouter(db: DbClient, config: ServerConfig): Router
       [parsed.data.channel, cleanUrl, now, userId]
     );
     res.json({ ok: true, channel: parsed.data.channel, webhookUrl: cleanUrl });
+  });
+
+  const testWebhookSchema = z.object({
+    channel: z.enum(['wecom', 'dingtalk', 'feishu']),
+    webhookUrl: z.string().min(1).max(300),
+  });
+
+  router.post('/notify-settings/test', webhookTestLimiter, async (req, res) => {
+    const parsed = testWebhookSchema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({
+        error: 'INVALID_WEBHOOK_PARAMS',
+        message: '请选择通知渠道并填写合法的 Webhook 地址',
+      });
+      return;
+    }
+    const cleanUrl = parsed.data.webhookUrl.trim();
+    if (!isValidCnWebhookUrl(cleanUrl)) {
+      res.status(400).json({
+        error: 'INVALID_WEBHOOK_URL',
+        message: '仅支持企业微信 (qyapi.weixin.qq.com)、钉钉 (oapi.dingtalk.com) 或飞书 (open.feishu.cn) 的 HTTPS 机器人地址',
+      });
+      return;
+    }
+
+    const text = `✅ Vanpower K12 通知测试成功\n账号：${req.authUser!.displayName || '家长'}\n当孩子完成一轮练习后，学习报告将自动推送到此群。`;
+    const body =
+      parsed.data.channel === 'feishu'
+        ? { msg_type: 'text', content: { text } }
+        : { msgtype: 'text', text: { content: text } };
+
+    try {
+      const resp = await webhookFetch(cleanUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(8_000),
+      });
+      if (!resp.ok) {
+        res.status(502).json({
+          error: 'WEBHOOK_TEST_FAILED',
+          message: `测试推送返回 HTTP ${resp.status}，请检查机器人地址与安全设置`,
+        });
+        return;
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      console.warn('[guardian/notify-settings/test] failed:', err);
+      res.status(502).json({
+        error: 'WEBHOOK_TEST_FAILED',
+        message: '测试推送超时或网络异常，请核对 Webhook 地址后重试',
+      });
+    }
   });
 
   router.post('/students/:studentUid/reset-code', resetLimiter, async (req, res) => {

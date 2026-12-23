@@ -19,12 +19,14 @@ export interface AppDependencies {
   config: ServerConfig;
   wechatFetch?: FetchLike;
   smsFetch?: FetchLike;
+  webhookFetch?: FetchLike;
   qwenClient?: OpenAICompatClient;
 }
 
 export function createApp(deps: AppDependencies): Express {
   const { db, config } = deps;
   const app = express();
+  app.disable('x-powered-by');
   app.set('trust proxy', 1);
 
   const wechatService = new WeChatService(config, deps.wechatFetch);
@@ -68,7 +70,7 @@ export function createApp(deps: AppDependencies): Express {
 
   app.use('/api/auth', createAuthRouter({ db, config, wechatService, smsService }));
   app.use('/api/user', createUserRouter(db));
-  app.use('/api/guardian', createGuardianRouter(db, config));
+  app.use('/api/guardian', createGuardianRouter(db, config, deps.webhookFetch));
   app.use('/api', createProgressRouter({ db, config, wechatService }));
   app.use('/api/ai', createAiRouter(qwenService));
 

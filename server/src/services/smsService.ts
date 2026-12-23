@@ -76,6 +76,7 @@ export class SmsService {
         'Content-Type': 'application/x-www-form-urlencoded',
       },
       body,
+      signal: AbortSignal.timeout(10_000),
     });
 
     const text = await res.text();

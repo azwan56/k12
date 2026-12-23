@@ -428,3 +428,85 @@ export function recordLocalDailyMistake(
     // Ignore storage quota errors
   }
 }
+
+export type MistakeReviewStatus = 'pending' | 'reviewing' | 'mastered';
+export type MistakeReviewAction = 'reviewed' | 'mastered' | 'reset';
+
+export interface MistakeReviewRecord {
+  status: MistakeReviewStatus;
+  reviewCount: number;
+  lastReviewedAt: number;
+  nextReviewAt: number | null;
+}
+
+export const REVIEW_INTERVAL_DAYS = [1, 3, 7] as const;
+const ONE_DAY_MS = 24 * 60 * 60 * 1000;
+const MISTAKE_REVIEWS_PREFIX = 'k12_mistake_reviews_v1_';
+
+export function computeNextReviewRecord(
+  prev: MistakeReviewRecord | undefined,
+  action: MistakeReviewAction,
+  nowMs: number = Date.now()
+): MistakeReviewRecord {
+  if (action === 'reset') {
+    return { status: 'pending', reviewCount: 0, lastReviewedAt: nowMs, nextReviewAt: null };
+  }
+  const nextCount = Math.max(0, prev?.reviewCount ?? 0) + 1;
+  if (action === 'mastered') {
+    return { status: 'mastered', reviewCount: nextCount, lastReviewedAt: nowMs, nextReviewAt: null };
+  }
+  const intervalDays =
+    REVIEW_INTERVAL_DAYS[Math.min(nextCount - 1, REVIEW_INTERVAL_DAYS.length - 1)];
+  return {
+    status: 'reviewing',
+    reviewCount: nextCount,
+    lastReviewedAt: nowMs,
+    nextReviewAt: nowMs + intervalDays * ONE_DAY_MS,
+  };
+}
+
+export function isMistakeDueForReview(
+  record: MistakeReviewRecord | undefined,
+  nowMs: number = Date.now()
+): boolean {
+  if (!record || record.status === 'pending') return true;
+  if (record.status === 'mastered') return false;
+  return record.nextReviewAt === null || record.nextReviewAt <= nowMs;
+}
+
+export function loadMistakeReviews(
+  uid: string | null | undefined
+): Record<string, MistakeReviewRecord> {
+  if (typeof localStorage === 'undefined') return {};
+  try {
+    const raw = localStorage.getItem(`${MISTAKE_REVIEWS_PREFIX}${uid || 'guest'}`);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    return parsed as Record<string, MistakeReviewRecord>;
+  } catch {
+    return {};
+  }
+}
+
+export function saveMistakeReview(
+  uid: string | null | undefined,
+  mistakeKey: string,
+  action: MistakeReviewAction,
+  nowMs: number = Date.now()
+): Record<string, MistakeReviewRecord> {
+  const current = loadMistakeReviews(uid);
+  const nextRecord = computeNextReviewRecord(current[mistakeKey], action, nowMs);
+  const updated: Record<string, MistakeReviewRecord> = {
+    ...current,
+    [mistakeKey]: nextRecord,
+  };
+  if (typeof localStorage !== 'undefined') {
+    try {
+      localStorage.setItem(`${MISTAKE_REVIEWS_PREFIX}${uid || 'guest'}`, JSON.stringify(updated));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }
+  return updated;
+}
