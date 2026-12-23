@@ -283,3 +283,214 @@ export async function getUserMaskedPhone(db: DbClient, userId: string): Promise<
   );
   return identity?.identifier ? maskPhoneNumber(identity.identifier) : null;
 }
+
+export interface PhoneIdentityRow {
+  id: string;
+  user_id: string;
+  identifier: string;
+  meta_json: string;
+}
+
+export function hashResetCode(secret: string, phone: string, code: string): string {
+  return crypto.createHash('sha256').update(`${secret}:reset:${phone}:${code}`).digest('hex');
+}
+
+export function verifyResetCodeHash(
+  secret: string,
+  phone: string,
+  code: string,
+  storedHash: string
+): boolean {
+  if (!storedHash) return false;
+  try {
+    const actual = Buffer.from(hashResetCode(secret, phone, code), 'hex');
+    const expected = Buffer.from(storedHash, 'hex');
+    if (actual.length === 0 || actual.length !== expected.length) return false;
+    return crypto.timingSafeEqual(actual, expected);
+  } catch {
+    return false;
+  }
+}
+
+export async function findPhoneIdentityByPhone(
+  db: DbQueryRunner,
+  phone: string
+): Promise<PhoneIdentityRow | null> {
+  return db.queryOne<PhoneIdentityRow>(
+    `SELECT id, user_id, identifier, meta_json
+     FROM user_identities
+     WHERE provider = 'phone_password' AND identifier = $1
+     LIMIT 1`,
+    [phone.trim()]
+  );
+}
+
+export async function findPhoneIdentityByUserId(
+  db: DbQueryRunner,
+  userId: string
+): Promise<PhoneIdentityRow | null> {
+  return db.queryOne<PhoneIdentityRow>(
+    `SELECT id, user_id, identifier, meta_json
+     FROM user_identities
+     WHERE user_id = $1 AND provider = 'phone_password'
+     LIMIT 1`,
+    [userId]
+  );
+}
+
+async function applyPhonePasswordUpdateTx(
+  tx: DbQueryRunner,
+  params: { userId: string; newPassword: string; now: number }
+): Promise<{ maskedPhone: string } | null> {
+  const identity = await findPhoneIdentityByUserId(tx, params.userId);
+  if (!identity) return null;
+
+  const masked = maskPhoneNumber(identity.identifier);
+  const prevMeta = safeJsonParse<Record<string, unknown>>(identity.meta_json, {});
+  const nextMeta = {
+    ...prevMeta,
+    passwordHash: hashPassword(params.newPassword),
+    phoneMasked: masked,
+    passwordUpdatedAt: params.now,
+  };
+
+  await tx.execute(`UPDATE user_identities SET meta_json = $1 WHERE id = $2`, [
+    JSON.stringify(nextMeta),
+    identity.id,
+  ]);
+  await tx.execute(`UPDATE users SET updated_at = $1 WHERE id = $2`, [params.now, params.userId]);
+  await tx.execute(
+    `UPDATE password_reset_codes SET consumed_at = $1 WHERE user_id = $2 AND consumed_at IS NULL`,
+    [params.now, params.userId]
+  );
+
+  return { maskedPhone: masked };
+}
+
+export async function updatePhoneUserPassword(
+  db: DbClient,
+  params: { userId: string; newPassword: string }
+): Promise<{ maskedPhone: string } | null> {
+  const now = Date.now();
+  return db.transaction((tx) =>
+    applyPhonePasswordUpdateTx(tx, {
+      userId: params.userId,
+      newPassword: params.newPassword,
+      now,
+    })
+  );
+}
+
+export async function createPasswordResetCode(
+  db: DbClient,
+  params: {
+    secret: string;
+    userId: string;
+    phone: string;
+    channel: 'sms' | 'guardian';
+    issuedByUserId?: string | null;
+    ttlMs: number;
+  }
+): Promise<{ id: string; code: string; expiresAt: number }> {
+  const cleanPhone = params.phone.trim();
+  const code = String(crypto.randomInt(100000, 1000000));
+  const now = Date.now();
+  const expiresAt = now + params.ttlMs;
+  const id = `prc_${crypto.randomUUID()}`;
+  const codeHash = hashResetCode(params.secret, cleanPhone, code);
+
+  await db.execute(
+    `INSERT INTO password_reset_codes (
+      id, user_id, phone, code_hash, channel, issued_by_user_id,
+      attempts, max_attempts, expires_at, consumed_at, created_at
+    ) VALUES ($1, $2, $3, $4, $5, $6, 0, 5, $7, NULL, $8)`,
+    [
+      id,
+      params.userId,
+      cleanPhone,
+      codeHash,
+      params.channel,
+      params.issuedByUserId ?? null,
+      expiresAt,
+      now,
+    ]
+  );
+
+  return { id, code, expiresAt };
+}
+
+export async function verifyAndResetPhonePassword(
+  db: DbClient,
+  params: { secret: string; phone: string; code: string; newPassword: string }
+): Promise<
+  | { ok: true; user: UserRow; maskedPhone: string }
+  | { ok: false; reason: 'INVALID_OR_EXPIRED' | 'TOO_MANY_ATTEMPTS' }
+> {
+  const cleanPhone = params.phone.trim();
+  const cleanCode = params.code.trim();
+  const now = Date.now();
+
+  return db.transaction(async (tx) => {
+    const identity = await findPhoneIdentityByPhone(tx, cleanPhone);
+    if (!identity) {
+      return { ok: false, reason: 'INVALID_OR_EXPIRED' };
+    }
+
+    const activeRows = await tx.query<{
+      id: string;
+      user_id: string;
+      code_hash: string;
+      attempts: number;
+      max_attempts: number;
+      expires_at: number;
+    }>(
+      `SELECT id, user_id, code_hash, attempts, max_attempts, expires_at
+       FROM password_reset_codes
+       WHERE phone = $1 AND consumed_at IS NULL AND expires_at > $2
+       ORDER BY created_at DESC
+       LIMIT 3`,
+      [cleanPhone, now]
+    );
+
+    const matched = activeRows.find(
+      (row) =>
+        Number(row.attempts) < Number(row.max_attempts) &&
+        verifyResetCodeHash(params.secret, cleanPhone, cleanCode, row.code_hash)
+    );
+
+    if (!matched) {
+      const newest = activeRows[0];
+      if (!newest) {
+        return { ok: false, reason: 'INVALID_OR_EXPIRED' };
+      }
+      const prevAttempts = Number(newest.attempts);
+      const maxAttempts = Number(newest.max_attempts);
+      if (prevAttempts >= maxAttempts) {
+        return { ok: false, reason: 'TOO_MANY_ATTEMPTS' };
+      }
+      await tx.execute(`UPDATE password_reset_codes SET attempts = attempts + 1 WHERE id = $1`, [
+        newest.id,
+      ]);
+      if (prevAttempts + 1 >= maxAttempts) {
+        return { ok: false, reason: 'TOO_MANY_ATTEMPTS' };
+      }
+      return { ok: false, reason: 'INVALID_OR_EXPIRED' };
+    }
+
+    const updated = await applyPhonePasswordUpdateTx(tx, {
+      userId: identity.user_id,
+      newPassword: params.newPassword,
+      now,
+    });
+    if (!updated) {
+      return { ok: false, reason: 'INVALID_OR_EXPIRED' };
+    }
+
+    const user = await tx.queryOne<UserRow>(`SELECT * FROM users WHERE id = $1`, [identity.user_id]);
+    if (!user) {
+      return { ok: false, reason: 'INVALID_OR_EXPIRED' };
+    }
+
+    return { ok: true, user, maskedPhone: updated.maskedPhone };
+  });
+}

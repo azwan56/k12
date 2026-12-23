@@ -10,8 +10,10 @@ import type { OpenAICompatClient } from '../services/qwenService.js';
 
 async function startTestServer(options?: {
   wechatFetch?: typeof fetch;
+  smsFetch?: typeof fetch;
   qwenClient?: OpenAICompatClient;
   wechatOAuthEnabled?: boolean;
+  smsConfigured?: boolean;
 }) {
   const db = createDbClient({ sqlitePath: ':memory:' });
   await ensureSchema(db);
@@ -23,6 +25,10 @@ async function startTestServer(options?: {
     wechatAppSecret: 'wx_test_secret',
     wechatWebhookToken: 'wx_test_token',
     wechatOAuthEnabled: options?.wechatOAuthEnabled,
+    aliyunSmsAccessKeyId: options?.smsConfigured ? 'LTAI_test_key' : '',
+    aliyunSmsAccessKeySecret: options?.smsConfigured ? 'test_sms_secret_key_value' : '',
+    aliyunSmsSignName: options?.smsConfigured ? '万跑科技' : '',
+    aliyunSmsTemplateCode: options?.smsConfigured ? 'SMS_123456789' : '',
     dashscopeApiKey: 'sk-test-dashscope',
     appOrigin: 'https://k12.vanpower.net',
     allowedOrigins: ['https://k12.vanpower.net', 'http://localhost:3000'],
@@ -32,6 +38,7 @@ async function startTestServer(options?: {
     db,
     config,
     wechatFetch: options?.wechatFetch,
+    smsFetch: options?.smsFetch,
     qwenClient: options?.qwenClient,
   });
 
@@ -523,6 +530,260 @@ test('phone register, duplicate check, password login, and wechatOAuthEnabled to
     assert.equal(meJson.user.provider, 'phone');
     assert.equal(meJson.user.phone, '138****8000');
     assert.equal(meJson.user.displayName, '张同学');
+  } finally {
+    await srv.close();
+  }
+});
+
+test('phone SMS reset flow, rate limits, attempt lockout, and unconfigured 503', async () => {
+  // 1. Unconfigured SMS returns smsConfigured: false and 503 on reset-code
+  const unconfSrv = await startTestServer({ smsConfigured: false });
+  try {
+    const h = await fetch(`${unconfSrv.baseUrl}/api/health`).then((r) => r.json());
+    assert.equal(h.smsConfigured, false);
+
+    const unconfRes = await fetch(`${unconfSrv.baseUrl}/api/auth/phone/reset-code`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone: '13911112222' }),
+    });
+    assert.equal(unconfRes.status, 503);
+    assert.equal((await unconfRes.json()).error, 'SMS_NOT_CONFIGURED');
+  } finally {
+    await unconfSrv.close();
+  }
+
+  // 2. Configured SMS mock captures code & verifies full lifecycle
+  const sentSmsBodies: string[] = [];
+  const srv = await startTestServer({
+    smsConfigured: true,
+    smsFetch: (async (_url, init) => {
+      sentSmsBodies.push(String(init?.body || ''));
+      return new Response(JSON.stringify({ Code: 'OK', Message: 'OK' }), { status: 200 });
+    }) as typeof fetch,
+  });
+  try {
+    const h = await fetch(`${srv.baseUrl}/api/health`).then((r) => r.json());
+    assert.equal(h.smsConfigured, true);
+
+    await fetch(`${srv.baseUrl}/api/auth/phone/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        phone: '13911112222',
+        password: 'OldPassword123',
+        displayName: 'Monte',
+      }),
+    });
+
+    // Unregistered phone -> 404
+    const notFound = await fetch(`${srv.baseUrl}/api/auth/phone/reset-code`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone: '13900000000' }),
+    });
+    assert.equal(notFound.status, 404);
+
+    // Send SMS code
+    const send1 = await fetch(`${srv.baseUrl}/api/auth/phone/reset-code`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone: '13911112222' }),
+    });
+    assert.equal(send1.status, 200);
+    assert.equal(sentSmsBodies.length, 1);
+
+    // Cooldown triggers 429 within 60s
+    const send2 = await fetch(`${srv.baseUrl}/api/auth/phone/reset-code`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone: '13911112222' }),
+    });
+    assert.equal(send2.status, 429);
+    assert.equal((await send2.json()).error, 'COOLDOWN_ACTIVE');
+
+    const parsedParams = new URLSearchParams(sentSmsBodies[0]);
+    assert.equal(parsedParams.get('PhoneNumbers'), '13911112222');
+    assert.equal(parsedParams.get('Action'), 'SendSms');
+    const code = JSON.parse(parsedParams.get('TemplateParam') || '{}').code;
+    assert.match(code, /^\d{6}$/);
+
+    // Wrong code 5 times -> locks on 5th try
+    const badCode = code === '000000' ? '111111' : '000000';
+    for (let i = 1; i <= 4; i++) {
+      const r = await fetch(`${srv.baseUrl}/api/auth/phone/reset-password`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ phone: '13911112222', code: badCode, newPassword: 'NewPassword999' }),
+      });
+      assert.equal(r.status, 400);
+      assert.equal((await r.json()).error, 'INVALID_OR_EXPIRED');
+    }
+    const r5 = await fetch(`${srv.baseUrl}/api/auth/phone/reset-password`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone: '13911112222', code: badCode, newPassword: 'NewPassword999' }),
+    });
+    assert.equal(r5.status, 400);
+    assert.equal((await r5.json()).error, 'TOO_MANY_ATTEMPTS');
+
+    // Bypass cooldown in DB for clean test of valid reset
+    await srv.db.execute(`UPDATE password_reset_codes SET created_at = created_at - 70000`);
+    const send3 = await fetch(`${srv.baseUrl}/api/auth/phone/reset-code`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone: '13911112222' }),
+    });
+    assert.equal(send3.status, 200);
+    const code2 = JSON.parse(new URLSearchParams(sentSmsBodies[1]).get('TemplateParam') || '{}').code;
+
+    // Reset with valid code succeeds & sets cookie
+    const resetOk = await fetch(`${srv.baseUrl}/api/auth/phone/reset-password`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone: '13911112222', code: code2, newPassword: 'NewPassword999' }),
+    });
+    assert.equal(resetOk.status, 200);
+    assert.ok(extractSessionCookie(resetOk).startsWith('k12_cn_session='));
+
+    // Reusing code2 fails
+    const reuse = await fetch(`${srv.baseUrl}/api/auth/phone/reset-password`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone: '13911112222', code: code2, newPassword: 'AnotherPwd111' }),
+    });
+    assert.equal(reuse.status, 400);
+
+    // Old password rejected, new password accepted
+    const oldLogin = await fetch(`${srv.baseUrl}/api/auth/phone/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone: '13911112222', password: 'OldPassword123' }),
+    });
+    assert.equal(oldLogin.status, 401);
+
+    const newLogin = await fetch(`${srv.baseUrl}/api/auth/phone/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone: '13911112222', password: 'NewPassword999' }),
+    });
+    assert.equal(newLogin.status, 200);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('guardian-assisted student password reset and self-service change-password', async () => {
+  const srv = await startTestServer({ smsConfigured: false });
+  try {
+    // Register student Monte, bound parent, and stranger parent
+    const stuReg = await fetch(`${srv.baseUrl}/api/auth/phone/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone: '13812345678', password: 'MonteInitialPwd', displayName: 'Monte' }),
+    });
+    const stuJson = await stuReg.json();
+    const stuCookie = extractSessionCookie(stuReg);
+    const monteUid = stuJson.user.uid;
+
+    const parReg = await fetch(`${srv.baseUrl}/api/auth/phone/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone: '13800001111', password: 'ParentPwd123', displayName: 'Alex' }),
+    });
+    const parCookie = extractSessionCookie(parReg);
+
+    const strangerReg = await fetch(`${srv.baseUrl}/api/auth/phone/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone: '13800002222', password: 'StrangerPwd123', displayName: 'Stranger' }),
+    });
+    const strangerCookie = extractSessionCookie(strangerReg);
+
+    // Bind parent -> Monte
+    const inv = await fetch(`${srv.baseUrl}/api/guardian/invites`, {
+      method: 'POST',
+      headers: { Cookie: parCookie },
+    }).then((r) => r.json());
+    const acc = await fetch(`${srv.baseUrl}/api/guardian/accept`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: stuCookie },
+      body: JSON.stringify({ code: inv.code }),
+    });
+    assert.equal(acc.status, 200);
+
+    // Stranger cannot issue code or reset Monte's password -> 403
+    const forbid1 = await fetch(`${srv.baseUrl}/api/guardian/students/${monteUid}/reset-code`, {
+      method: 'POST',
+      headers: { Cookie: strangerCookie },
+    });
+    assert.equal(forbid1.status, 403);
+    const forbid2 = await fetch(`${srv.baseUrl}/api/guardian/students/${monteUid}/reset-password`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: strangerCookie },
+      body: JSON.stringify({ newPassword: 'HackedPassword' }),
+    });
+    assert.equal(forbid2.status, 403);
+
+    // Bound parent issues 6-digit code -> Monte resets on login screen
+    const issueRes = await fetch(`${srv.baseUrl}/api/guardian/students/${monteUid}/reset-code`, {
+      method: 'POST',
+      headers: { Cookie: parCookie },
+    });
+    assert.equal(issueRes.status, 200);
+    const issueJson = await issueRes.json();
+    assert.match(issueJson.code, /^\d{6}$/);
+    assert.equal(issueJson.studentPhoneMasked, '138****5678');
+
+    const stuResetRes = await fetch(`${srv.baseUrl}/api/auth/phone/reset-password`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        phone: '13812345678',
+        code: issueJson.code,
+        newPassword: 'MonteViaCode99',
+      }),
+    });
+    assert.equal(stuResetRes.status, 200);
+
+    // Bound parent directly resets Monte's password
+    const directRes = await fetch(`${srv.baseUrl}/api/guardian/students/${monteUid}/reset-password`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: parCookie },
+      body: JSON.stringify({ newPassword: 'MonteDirect888' }),
+    });
+    assert.equal(directRes.status, 200);
+    assert.equal((await directRes.json()).studentPhoneMasked, '138****5678');
+
+    const directLogin = await fetch(`${srv.baseUrl}/api/auth/phone/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone: '13812345678', password: 'MonteDirect888' }),
+    });
+    assert.equal(directLogin.status, 200);
+    const newMonteCookie = extractSessionCookie(directLogin);
+
+    // Authenticated self-service change-password
+    const badChange = await fetch(`${srv.baseUrl}/api/auth/phone/change-password`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: newMonteCookie },
+      body: JSON.stringify({ currentPassword: 'WrongCurrent', newPassword: 'MonteSelfChanged1' }),
+    });
+    assert.equal(badChange.status, 401);
+
+    const okChange = await fetch(`${srv.baseUrl}/api/auth/phone/change-password`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: newMonteCookie },
+      body: JSON.stringify({ currentPassword: 'MonteDirect888', newPassword: 'MonteSelfChanged1' }),
+    });
+    assert.equal(okChange.status, 200);
+
+    const finalLogin = await fetch(`${srv.baseUrl}/api/auth/phone/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone: '13812345678', password: 'MonteSelfChanged1' }),
+    });
+    assert.equal(finalLogin.status, 200);
   } finally {
     await srv.close();
   }

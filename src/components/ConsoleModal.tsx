@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { X, Save, MessageSquare, Loader2, Link2, Users, Gift, Plus, Trash2, CheckCircle2, UserCheck, BarChart3, Copy, Check } from 'lucide-react';
+import { X, Save, MessageSquare, Loader2, Link2, Users, Gift, Plus, Trash2, CheckCircle2, UserCheck, BarChart3, Copy, Check, KeyRound } from 'lucide-react';
 import { db } from '../lib/firebase';
 import { isCnRegion, formatAccountDisplay, isSyntheticCnEmail } from '../lib/region';
 import { cnApi } from '../lib/cnApi';
@@ -58,12 +58,18 @@ const ConsoleModal: React.FC<ConsoleModalProps> = ({ isOpen, onClose, isDarkMode
     const [acceptCodeInput, setAcceptCodeInput] = useState('');
     const [acceptBusy, setAcceptBusy] = useState(false);
     const [acceptMsg, setAcceptMsg] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+    const [curPassword, setCurPassword] = useState('');
+    const [newPassword, setNewPassword] = useState('');
+    const [confirmNewPassword, setConfirmNewPassword] = useState('');
+    const [pwdBusy, setPwdBusy] = useState(false);
+    const [pwdMsg, setPwdMsg] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
     const cnMode = isCnRegion();
 
     useEffect(() => {
         if (!isOpen) return;
         setProfileNameInput(profile.displayName);
         setProfileSaved(false);
+        setPwdMsg(null);
         const onKeyDown = (e: KeyboardEvent) => {
             if (e.key === 'Escape') onClose();
         };
@@ -474,6 +480,105 @@ const ConsoleModal: React.FC<ConsoleModalProps> = ({ isOpen, onClose, isDarkMode
                                         </div>
                                     </div>
                                 </div>
+
+                                {/* Change Phone Password Card (CN phone accounts) */}
+                                {cnMode && user?.provider === 'phone' && (
+                                    <div className="p-6 rounded-xl border bg-zinc-50 border-black/10">
+                                        <div className="flex items-start gap-4 mb-4">
+                                            <div className="p-3 bg-amber-500 rounded-lg text-white shadow-md">
+                                                <KeyRound className="w-6 h-6" />
+                                            </div>
+                                            <div>
+                                                <h3 className="text-lg font-bold text-zinc-900">
+                                                    修改登录密码
+                                                </h3>
+                                                <p className="text-sm mt-1 text-zinc-500">
+                                                    更新当前手机号账号（{user.phone || '已绑定手机号'}）的登录密码，至少 6 位。
+                                                </p>
+                                            </div>
+                                        </div>
+                                        <form
+                                            onSubmit={async (e) => {
+                                                e.preventDefault();
+                                                if (!curPassword) {
+                                                    setPwdMsg({ kind: 'err', text: '请输入当前密码' });
+                                                    return;
+                                                }
+                                                if (newPassword.length < 6) {
+                                                    setPwdMsg({ kind: 'err', text: '新密码至少需要 6 位' });
+                                                    return;
+                                                }
+                                                if (newPassword !== confirmNewPassword) {
+                                                    setPwdMsg({ kind: 'err', text: '两次输入的新密码不一致' });
+                                                    return;
+                                                }
+                                                setPwdBusy(true);
+                                                setPwdMsg(null);
+                                                try {
+                                                    await cnApi.changePhonePassword({
+                                                        currentPassword: curPassword,
+                                                        newPassword,
+                                                    });
+                                                    setCurPassword('');
+                                                    setNewPassword('');
+                                                    setConfirmNewPassword('');
+                                                    setPwdMsg({ kind: 'ok', text: '登录密码修改成功！' });
+                                                } catch (err) {
+                                                    setPwdMsg({
+                                                        kind: 'err',
+                                                        text: err instanceof Error ? err.message : '修改密码失败，请稍后重试',
+                                                    });
+                                                } finally {
+                                                    setPwdBusy(false);
+                                                }
+                                            }}
+                                            className="space-y-3"
+                                        >
+                                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                                                <input
+                                                    type="password"
+                                                    autoComplete="current-password"
+                                                    maxLength={64}
+                                                    value={curPassword}
+                                                    onChange={(e) => setCurPassword(e.target.value)}
+                                                    placeholder="当前密码"
+                                                    className="w-full px-3.5 py-2.5 rounded-lg border bg-white border-zinc-200 text-zinc-900 placeholder-zinc-400 outline-none focus:ring-2 focus:ring-amber-500 text-sm"
+                                                />
+                                                <input
+                                                    type="password"
+                                                    autoComplete="new-password"
+                                                    maxLength={64}
+                                                    value={newPassword}
+                                                    onChange={(e) => setNewPassword(e.target.value)}
+                                                    placeholder="新密码（6~64位）"
+                                                    className="w-full px-3.5 py-2.5 rounded-lg border bg-white border-zinc-200 text-zinc-900 placeholder-zinc-400 outline-none focus:ring-2 focus:ring-amber-500 text-sm"
+                                                />
+                                                <input
+                                                    type="password"
+                                                    autoComplete="new-password"
+                                                    maxLength={64}
+                                                    value={confirmNewPassword}
+                                                    onChange={(e) => setConfirmNewPassword(e.target.value)}
+                                                    placeholder="确认新密码"
+                                                    className="w-full px-3.5 py-2.5 rounded-lg border bg-white border-zinc-200 text-zinc-900 placeholder-zinc-400 outline-none focus:ring-2 focus:ring-amber-500 text-sm"
+                                                />
+                                            </div>
+                                            <button
+                                                type="submit"
+                                                disabled={pwdBusy}
+                                                className="px-5 py-2 bg-amber-500 hover:bg-amber-600 text-white font-medium rounded-lg transition-colors inline-flex items-center gap-2 disabled:opacity-50 text-sm"
+                                            >
+                                                {pwdBusy && <Loader2 className="w-4 h-4 animate-spin" />}
+                                                {pwdBusy ? '保存中...' : '确认修改密码'}
+                                            </button>
+                                            {pwdMsg && (
+                                                <p className={`text-sm font-medium ${pwdMsg.kind === 'ok' ? 'text-emerald-600' : 'text-rose-600'}`}>
+                                                    {pwdMsg.text}
+                                                </p>
+                                            )}
+                                        </form>
+                                    </div>
+                                )}
 
                                 {/* Integration Card: Notification Channel */}
                                 {cnMode ? (

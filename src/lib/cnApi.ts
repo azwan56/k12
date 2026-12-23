@@ -57,10 +57,13 @@ async function apiFetch<T>(
 
 export const cnApi = {
   getHealth: () =>
-    apiFetch<{ ok: boolean; region: string; wechatConfigured: boolean; devAuthEnabled: boolean }>(
-      '/api/health',
-      { method: 'GET', timeoutMs: 5000 }
-    ),
+    apiFetch<{
+      ok: boolean;
+      region: string;
+      wechatConfigured: boolean;
+      smsConfigured?: boolean;
+      devAuthEnabled: boolean;
+    }>('/api/health', { method: 'GET', timeoutMs: 5000 }),
 
   getMe: () => apiFetch<{ user: AppUser | null }>('/api/auth/me', { method: 'GET', timeoutMs: 6000 }),
 
@@ -97,6 +100,27 @@ export const cnApi = {
 
   phoneLogin: (payload: { phone: string; password: string }) =>
     apiFetch<{ user: AppUser }>('/api/auth/phone/login', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  sendPhoneResetCode: (phone: string) =>
+    apiFetch<{ ok: boolean; cooldownSec: number; expiresAt: number }>(
+      '/api/auth/phone/reset-code',
+      {
+        method: 'POST',
+        body: JSON.stringify({ phone }),
+      }
+    ),
+
+  resetPhonePassword: (payload: { phone: string; code: string; newPassword: string }) =>
+    apiFetch<{ ok: boolean; user: AppUser }>('/api/auth/phone/reset-password', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  changePhonePassword: (payload: { currentPassword: string; newPassword: string }) =>
+    apiFetch<{ ok: boolean }>('/api/auth/phone/change-password', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
@@ -152,6 +176,21 @@ export const cnApi = {
       method: 'PUT',
       body: JSON.stringify({ channel, webhookUrl }),
     }),
+
+  issueStudentResetCode: (studentUid: string) =>
+    apiFetch<{ code: string; expiresAt: number; studentPhoneMasked: string }>(
+      `/api/guardian/students/${encodeURIComponent(studentUid)}/reset-code`,
+      { method: 'POST' }
+    ),
+
+  guardianResetStudentPassword: (studentUid: string, newPassword: string) =>
+    apiFetch<{ ok: boolean; studentPhoneMasked: string }>(
+      `/api/guardian/students/${encodeURIComponent(studentUid)}/reset-password`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ newPassword }),
+      }
+    ),
 
   getProgressSummary: () =>
     apiFetch<{ summary: StudentProgressSummary | null }>('/api/progress/me', { method: 'GET' }),

@@ -1,9 +1,11 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
+  ArrowLeft,
   Check,
   Copy,
   Eye,
   EyeOff,
+  KeyRound,
   Loader2,
   Lock,
   Phone,
@@ -19,7 +21,7 @@ import { cnApi, CnApiError } from '../lib/cnApi';
 import { getApiBaseUrl, isMobileBrowser, isWeChatBrowser } from '../lib/region';
 
 type LoginTab = 'phone' | 'wechat';
-type PhoneMode = 'login' | 'register';
+type PhoneMode = 'login' | 'register' | 'reset';
 
 export default function CnLoginModal() {
   const { loginModalOpen, closeLoginModal, refreshSession } = useAuth();
@@ -30,6 +32,11 @@ export default function CnLoginModal() {
 
   const [phone, setPhone] = useState('');
   const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [resetCode, setResetCode] = useState('');
+  const [smsCooldown, setSmsCooldown] = useState(0);
+  const [smsSending, setSmsSending] = useState(false);
+  const [smsSentNotice, setSmsSentNotice] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [displayName, setDisplayName] = useState('');
   const [grade, setGrade] = useState<'G6' | 'G7'>('G6');
@@ -38,6 +45,7 @@ export default function CnLoginModal() {
 
   const [health, setHealth] = useState<{
     wechatConfigured: boolean;
+    smsConfigured: boolean;
     devAuthEnabled: boolean;
   } | null>(null);
 
@@ -106,6 +114,7 @@ export default function CnLoginModal() {
         if (cancelled) return;
         setHealth({
           wechatConfigured: res.wechatConfigured,
+          smsConfigured: Boolean(res.smsConfigured),
           devAuthEnabled: res.devAuthEnabled,
         });
         if (!res.wechatConfigured) {
@@ -114,7 +123,7 @@ export default function CnLoginModal() {
       })
       .catch(() => {
         if (!cancelled) {
-          setHealth({ wechatConfigured: false, devAuthEnabled: false });
+          setHealth({ wechatConfigured: false, smsConfigured: false, devAuthEnabled: false });
           setActiveTab('phone');
         }
       });
@@ -178,7 +187,35 @@ export default function CnLoginModal() {
     };
   }, [loginModalOpen, activeTab, inWeChat, qrState.status, qrState.sceneId, refreshSession, closeLoginModal]);
 
+  useEffect(() => {
+    if (!loginModalOpen || smsCooldown <= 0) return;
+    const timer = window.setInterval(() => {
+      setSmsCooldown((c) => (c > 1 ? c - 1 : 0));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [loginModalOpen, smsCooldown]);
+
   if (!loginModalOpen) return null;
+
+  const handleSendResetCode = async () => {
+    const cleanPhone = phone.replace(/\D/g, '').slice(0, 11);
+    if (!/^1[3-9]\d{9}$/.test(cleanPhone)) {
+      setPhoneError('请先输入合法的 11 位中国大陆手机号');
+      return;
+    }
+    setSmsSending(true);
+    setPhoneError('');
+    setSmsSentNotice('');
+    try {
+      const res = await cnApi.sendPhoneResetCode(cleanPhone);
+      setSmsCooldown(res.cooldownSec || 60);
+      setSmsSentNotice(`验证码已发送至 ${cleanPhone.slice(0, 3)}****${cleanPhone.slice(7)}，10 分钟内有效`);
+    } catch (err) {
+      setPhoneError(err instanceof Error ? err.message : '发送验证码失败，请稍后重试');
+    } finally {
+      setSmsSending(false);
+    }
+  };
 
   const handlePhoneSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -191,6 +228,39 @@ export default function CnLoginModal() {
       setPhoneError('请输入合法的 11 位中国大陆手机号');
       return;
     }
+
+    if (phoneMode === 'reset') {
+      const cleanCode = resetCode.replace(/\D/g, '').slice(0, 6);
+      if (!/^\d{6}$/.test(cleanCode)) {
+        setPhoneError('请输入 6 位数字验证码或家长重置码');
+        return;
+      }
+      if (password.length < 6) {
+        setPhoneError('请设置至少 6 位的新密码');
+        return;
+      }
+      if (password !== confirmPassword) {
+        setPhoneError('两次输入的新密码不一致');
+        return;
+      }
+      setPhoneBusy(true);
+      setPhoneError('');
+      try {
+        await cnApi.resetPhonePassword({
+          phone: cleanPhone,
+          code: cleanCode,
+          newPassword: password,
+        });
+        await refreshSession();
+        closeLoginModal();
+      } catch (err) {
+        setPhoneError(err instanceof Error ? err.message : '重置密码失败，请核对重置码');
+      } finally {
+        setPhoneBusy(false);
+      }
+      return;
+    }
+
     if (password.length < (phoneMode === 'register' ? 6 : 1)) {
       setPhoneError(phoneMode === 'register' ? '请设置至少 6 位登录密码' : '请输入登录密码');
       return;
@@ -342,32 +412,56 @@ export default function CnLoginModal() {
 
         {activeTab === 'phone' ? (
           <form onSubmit={handlePhoneSubmit} className="mt-4 rounded-2xl border-[3px] border-ink bg-white p-4 sm:p-5 space-y-3.5">
-            <div className="grid grid-cols-2 gap-2 p-1 rounded-xl bg-amber-50 border-2 border-ink/15">
-              <button
-                type="button"
-                onClick={() => {
-                  setPhoneMode('login');
-                  setPhoneError('');
-                }}
-                className={`py-1.5 rounded-lg text-xs sm:text-sm font-black transition-colors ${
-                  phoneMode === 'login' ? 'bg-ink text-white' : 'text-slate-600 hover:text-ink'
-                }`}
-              >
-                已有账号登录
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setPhoneMode('register');
-                  setPhoneError('');
-                }}
-                className={`py-1.5 rounded-lg text-xs sm:text-sm font-black transition-colors ${
-                  phoneMode === 'register' ? 'bg-ink text-white' : 'text-slate-600 hover:text-ink'
-                }`}
-              >
-                新用户注册
-              </button>
-            </div>
+            {phoneMode === 'reset' ? (
+              <div className="flex items-center justify-between gap-2 pb-1 border-b-2 border-slate-100">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPhoneMode('login');
+                    setPhoneError('');
+                    setPassword('');
+                    setConfirmPassword('');
+                    setResetCode('');
+                    setSmsSentNotice('');
+                  }}
+                  className="inline-flex items-center gap-1 text-xs font-black text-slate-600 hover:text-ink"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" aria-hidden="true" />
+                  返回登录
+                </button>
+                <span className="inline-flex items-center gap-1 text-sm font-black text-ink">
+                  <KeyRound className="w-4 h-4 text-amber-600" aria-hidden="true" />
+                  手机密码重置
+                </span>
+              </div>
+            ) : (
+              <div className="grid grid-cols-2 gap-2 p-1 rounded-xl bg-amber-50 border-2 border-ink/15">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPhoneMode('login');
+                    setPhoneError('');
+                  }}
+                  className={`py-1.5 rounded-lg text-xs sm:text-sm font-black transition-colors ${
+                    phoneMode === 'login' ? 'bg-ink text-white' : 'text-slate-600 hover:text-ink'
+                  }`}
+                >
+                  已有账号登录
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPhoneMode('register');
+                    setPhoneError('');
+                  }}
+                  className={`py-1.5 rounded-lg text-xs sm:text-sm font-black transition-colors ${
+                    phoneMode === 'register' ? 'bg-ink text-white' : 'text-slate-600 hover:text-ink'
+                  }`}
+                >
+                  新用户注册
+                </button>
+              </div>
+            )}
 
             <div>
               <label className="block text-xs font-black text-slate-700 mb-1">手机号码</label>
@@ -386,19 +480,81 @@ export default function CnLoginModal() {
               </div>
             </div>
 
+            {phoneMode === 'reset' && (
+              <>
+                {!health?.smsConfigured && (
+                  <div className="rounded-xl border-2 border-amber-300 bg-amber-50 px-3 py-2.5 text-xs font-bold text-amber-950 leading-relaxed">
+                    暂未开通短信通道：请让已绑定家长在<span className="font-black">「家长督学看板」</span>点击<span className="font-black">「重置孩子密码」</span>生成 6 位一次性重置码填入下方（或由家长直接代设新密码）。
+                  </div>
+                )}
+
+                <div>
+                  <label className="block text-xs font-black text-slate-700 mb-1">
+                    {health?.smsConfigured ? '6 位短信验证码 / 家长重置码' : '6 位家长重置码'}
+                  </label>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      maxLength={6}
+                      value={resetCode}
+                      onChange={(e) => setResetCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                      placeholder="请输入 6 位数字重置码"
+                      className="flex-1 min-w-0 px-3.5 py-2.5 rounded-xl border-2 border-ink bg-cream/60 font-black text-sm tracking-[0.2em] outline-none focus:bg-white focus:ring-2 focus:ring-amber-400"
+                    />
+                    {health?.smsConfigured && (
+                      <button
+                        type="button"
+                        disabled={smsSending || smsCooldown > 0}
+                        onClick={() => void handleSendResetCode()}
+                        className="px-3 py-2.5 rounded-xl border-2 border-ink bg-amber-100 hover:bg-amber-200 text-xs font-black text-ink shrink-0 disabled:opacity-50"
+                      >
+                        {smsSending ? '发送中…' : smsCooldown > 0 ? `${smsCooldown}s 后重发` : '获取短信验证码'}
+                      </button>
+                    )}
+                  </div>
+                  {smsSentNotice && (
+                    <p className="mt-1 text-[11px] font-bold text-emerald-700">{smsSentNotice}</p>
+                  )}
+                </div>
+              </>
+            )}
+
             <div>
-              <label className="block text-xs font-black text-slate-700 mb-1">
-                {phoneMode === 'register' ? '设置登录密码（至少 6 位）' : '登录密码'}
-              </label>
+              <div className="flex items-center justify-between mb-1">
+                <label className="block text-xs font-black text-slate-700">
+                  {phoneMode === 'register'
+                    ? '设置登录密码（至少 6 位）'
+                    : phoneMode === 'reset'
+                      ? '设置新密码（至少 6 位）'
+                      : '登录密码'}
+                </label>
+                {phoneMode === 'login' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPhoneMode('reset');
+                      setPhoneError('');
+                      setPassword('');
+                      setConfirmPassword('');
+                      setResetCode('');
+                      setSmsSentNotice('');
+                    }}
+                    className="text-xs font-black text-amber-800 hover:text-ink underline"
+                  >
+                    忘记密码？
+                  </button>
+                )}
+              </div>
               <div className="relative">
                 <Lock className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" aria-hidden="true" />
                 <input
                   type={showPassword ? 'text' : 'password'}
-                  autoComplete={phoneMode === 'register' ? 'new-password' : 'current-password'}
+                  autoComplete={phoneMode === 'login' ? 'current-password' : 'new-password'}
                   maxLength={64}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
-                  placeholder={phoneMode === 'register' ? '请设置 6~64 位密码' : '请输入密码'}
+                  placeholder={phoneMode === 'login' ? '请输入密码' : '请设置 6~64 位新密码'}
                   className="w-full pl-10 pr-10 py-2.5 rounded-xl border-2 border-ink bg-cream/60 font-bold text-sm outline-none focus:bg-white focus:ring-2 focus:ring-amber-400"
                 />
                 <button
@@ -411,6 +567,24 @@ export default function CnLoginModal() {
                 </button>
               </div>
             </div>
+
+            {phoneMode === 'reset' && (
+              <div>
+                <label className="block text-xs font-black text-slate-700 mb-1">确认新密码</label>
+                <div className="relative">
+                  <Lock className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" aria-hidden="true" />
+                  <input
+                    type={showPassword ? 'text' : 'password'}
+                    autoComplete="new-password"
+                    maxLength={64}
+                    value={confirmPassword}
+                    onChange={(e) => setConfirmPassword(e.target.value)}
+                    placeholder="请再次输入新密码"
+                    className="w-full pl-10 pr-4 py-2.5 rounded-xl border-2 border-ink bg-cream/60 font-bold text-sm outline-none focus:bg-white focus:ring-2 focus:ring-amber-400"
+                  />
+                </div>
+              </div>
+            )}
 
             {phoneMode === 'register' && (
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
@@ -460,7 +634,11 @@ export default function CnLoginModal() {
               className="chunky bg-yellow-300 hover:bg-yellow-400 w-full py-3 text-base font-black text-ink flex items-center justify-center gap-2 disabled:opacity-50"
             >
               {phoneBusy && <Loader2 className="w-4 h-4 animate-spin" />}
-              {phoneMode === 'register' ? '注册并登录' : '立即登录'}
+              {phoneMode === 'register'
+                ? '注册并登录'
+                : phoneMode === 'reset'
+                  ? '确认重置并自动登录'
+                  : '立即登录'}
             </button>
 
             {health && !health.wechatConfigured && (

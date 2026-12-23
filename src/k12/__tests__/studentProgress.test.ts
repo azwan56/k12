@@ -533,7 +533,12 @@ describe('per-question lifecycle helpers & collectDailyMistakes', () => {
   });
 
   it('persists local daily mistakes without duplicating synced cloud activities', () => {
-    const ts = new Date(2026, 10, 24, 10, 0, 0).getTime();
+    const now = new Date();
+    now.setHours(10, 0, 0, 0);
+    const ts = now.getTime();
+    const todayKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(
+      now.getDate()
+    ).padStart(2, '0')}`;
     recordLocalDailyMistake('stu_1', {
       activityId: 'local_1',
       activityType: 'practice',
@@ -548,14 +553,14 @@ describe('per-question lifecycle helpers & collectDailyMistakes', () => {
       correctAnswer: '80 N',
     });
 
-    const loaded = loadLocalDailyMistakes('stu_1', '2026-11-24');
+    const loaded = loadLocalDailyMistakes('stu_1', todayKey);
     assert.equal(loaded.length, 1);
 
     // Merging when activityId is NOT yet in cloud includes local mistake
     const mergedUnsynced = collectDailyMistakes([], {
       mode: 'date',
-      dateKey: '2026-11-24',
-      now: new Date(ts),
+      dateKey: todayKey,
+      now,
       extraEntries: loaded,
     });
     assert.equal(mergedUnsynced.uniqueWrongCount, 1);
@@ -570,8 +575,8 @@ describe('per-question lifecycle helpers & collectDailyMistakes', () => {
     });
     const mergedSynced = collectDailyMistakes([cloudAct], {
       mode: 'date',
-      dateKey: '2026-11-24',
-      now: new Date(ts),
+      dateKey: todayKey,
+      now,
       extraEntries: loaded,
     });
     assert.equal(mergedSynced.uniqueWrongCount, 1);

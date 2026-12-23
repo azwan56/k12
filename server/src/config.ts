@@ -24,6 +24,11 @@ export interface ServerConfig {
   wechatWebhookToken: string;
   wechatTemplateIdReport: string;
   wechatOAuthEnabled: boolean;
+  aliyunSmsAccessKeyId: string;
+  aliyunSmsAccessKeySecret: string;
+  aliyunSmsSignName: string;
+  aliyunSmsTemplateCode: string;
+  aliyunSmsEndpoint: string;
   enableDevAuth: boolean;
 }
 
@@ -78,6 +83,11 @@ export function loadConfig(overrides?: Partial<ServerConfig>): ServerConfig {
     wechatWebhookToken: overrides?.wechatWebhookToken ?? process.env.WECHAT_WEBHOOK_TOKEN ?? '',
     wechatTemplateIdReport: overrides?.wechatTemplateIdReport ?? process.env.WECHAT_TEMPLATE_ID_REPORT ?? '',
     wechatOAuthEnabled,
+    aliyunSmsAccessKeyId: (overrides?.aliyunSmsAccessKeyId ?? process.env.ALIYUN_SMS_ACCESS_KEY_ID ?? '').trim(),
+    aliyunSmsAccessKeySecret: (overrides?.aliyunSmsAccessKeySecret ?? process.env.ALIYUN_SMS_ACCESS_KEY_SECRET ?? '').trim(),
+    aliyunSmsSignName: (overrides?.aliyunSmsSignName ?? process.env.ALIYUN_SMS_SIGN_NAME ?? '').trim(),
+    aliyunSmsTemplateCode: (overrides?.aliyunSmsTemplateCode ?? process.env.ALIYUN_SMS_TEMPLATE_CODE ?? '').trim(),
+    aliyunSmsEndpoint: (overrides?.aliyunSmsEndpoint ?? process.env.ALIYUN_SMS_ENDPOINT ?? 'https://dysmsapi.aliyuncs.com').trim().replace(/\/+$/, ''),
     enableDevAuth,
   };
 }

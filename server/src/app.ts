@@ -11,12 +11,14 @@ import { createProgressRouter } from './routes/progress.js';
 import { createUserRouter } from './routes/user.js';
 import { createWeChatWebhookRouter } from './routes/wechatWebhook.js';
 import { QwenService, type OpenAICompatClient } from './services/qwenService.js';
+import { SmsService } from './services/smsService.js';
 import { WeChatService, type FetchLike } from './services/wechatService.js';
 
 export interface AppDependencies {
   db: DbClient;
   config: ServerConfig;
   wechatFetch?: FetchLike;
+  smsFetch?: FetchLike;
   qwenClient?: OpenAICompatClient;
 }
 
@@ -26,6 +28,7 @@ export function createApp(deps: AppDependencies): Express {
   app.set('trust proxy', 1);
 
   const wechatService = new WeChatService(config, deps.wechatFetch);
+  const smsService = new SmsService(config, deps.smsFetch);
   const qwenService = new QwenService(db, config, deps.qwenClient);
 
   app.use(
@@ -58,13 +61,14 @@ export function createApp(deps: AppDependencies): Express {
       region: 'cn',
       dbDialect: db.dialect,
       wechatConfigured: wechatService.isConfigured(),
+      smsConfigured: smsService.isConfigured(),
       devAuthEnabled: config.enableDevAuth,
     });
   });
 
-  app.use('/api/auth', createAuthRouter({ db, config, wechatService }));
+  app.use('/api/auth', createAuthRouter({ db, config, wechatService, smsService }));
   app.use('/api/user', createUserRouter(db));
-  app.use('/api/guardian', createGuardianRouter(db));
+  app.use('/api/guardian', createGuardianRouter(db, config));
   app.use('/api', createProgressRouter({ db, config, wechatService }));
   app.use('/api/ai', createAiRouter(qwenService));
 

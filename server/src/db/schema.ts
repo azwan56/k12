@@ -99,7 +99,23 @@ const SCHEMA_STATEMENTS = [
     definition TEXT NOT NULL,
     synonyms_json TEXT NOT NULL DEFAULT '[]',
     created_at BIGINT NOT NULL
-  )`
+  )`,
+
+  `CREATE TABLE IF NOT EXISTS password_reset_codes (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    phone TEXT NOT NULL,
+    code_hash TEXT NOT NULL,
+    channel TEXT NOT NULL,
+    issued_by_user_id TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    max_attempts INTEGER NOT NULL DEFAULT 5,
+    expires_at BIGINT NOT NULL,
+    consumed_at BIGINT,
+    created_at BIGINT NOT NULL
+  )`,
+
+  `CREATE INDEX IF NOT EXISTS idx_password_reset_codes_phone_created ON password_reset_codes (phone, created_at DESC)`
 ];
 
 export async function ensureSchema(db: DbClient): Promise<void> {

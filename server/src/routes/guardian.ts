@@ -1,9 +1,18 @@
 import crypto from 'node:crypto';
 import { Router } from 'express';
 import { z } from 'zod';
+import type { ServerConfig } from '../config.js';
 import type { DbClient } from '../db/database.js';
 import { requireAuth } from '../middleware/auth.js';
-import { safeJsonParse, type UserRow } from '../services/userService.js';
+import { createRateLimiter } from '../middleware/rateLimit.js';
+import {
+  createPasswordResetCode,
+  findPhoneIdentityByUserId,
+  maskPhoneNumber,
+  safeJsonParse,
+  updatePhoneUserPassword,
+  type UserRow,
+} from '../services/userService.js';
 
 interface GuardianLinkRow {
   id: string;
@@ -55,9 +64,10 @@ export function isValidCnWebhookUrl(candidate: string): boolean {
   }
 }
 
-export function createGuardianRouter(db: DbClient): Router {
+export function createGuardianRouter(db: DbClient, config: ServerConfig): Router {
   const router = Router();
   router.use(requireAuth);
+  const resetLimiter = createRateLimiter({ windowMs: 10 * 60 * 1000, max: 15 });
 
   router.get('/students', async (req, res) => {
     const rows = await db.query<GuardianLinkRow>(
@@ -264,6 +274,87 @@ export function createGuardianRouter(db: DbClient): Router {
       [parsed.data.channel, cleanUrl, now, userId]
     );
     res.json({ ok: true, channel: parsed.data.channel, webhookUrl: cleanUrl });
+  });
+
+  router.post('/students/:studentUid/reset-code', resetLimiter, async (req, res) => {
+    const parentUid = req.authUser!.id;
+    const studentUid = typeof req.params.studentUid === 'string' ? req.params.studentUid.trim() : '';
+    if (!studentUid || studentUid.length > 128) {
+      res.status(400).json({ error: 'INVALID_STUDENT_ID', message: '无效的学生账号' });
+      return;
+    }
+
+    const link = await db.queryOne<{ id: string }>(
+      `SELECT id FROM guardian_links WHERE parent_user_id = $1 AND student_user_id = $2`,
+      [parentUid, studentUid]
+    );
+    if (!link) {
+      res.status(403).json({ error: 'FORBIDDEN', message: '您尚未绑定该学生，无法代为生成重置码' });
+      return;
+    }
+
+    const identity = await findPhoneIdentityByUserId(db, studentUid);
+    if (!identity) {
+      res.status(400).json({ error: 'NOT_PHONE_ACCOUNT', message: '该学生账号未绑定手机号密码登录' });
+      return;
+    }
+
+    const created = await createPasswordResetCode(db, {
+      secret: config.jwtSecret,
+      userId: studentUid,
+      phone: identity.identifier,
+      channel: 'guardian',
+      issuedByUserId: parentUid,
+      ttlMs: 15 * 60 * 1000,
+    });
+
+    res.json({
+      code: created.code,
+      expiresAt: created.expiresAt,
+      studentPhoneMasked: maskPhoneNumber(identity.identifier),
+    });
+  });
+
+  const guardianResetPwdSchema = z.object({
+    newPassword: z.string().min(6, '新密码至少需要 6 位').max(64, '新密码不能超过 64 位'),
+  });
+
+  router.post('/students/:studentUid/reset-password', resetLimiter, async (req, res) => {
+    const parentUid = req.authUser!.id;
+    const studentUid = typeof req.params.studentUid === 'string' ? req.params.studentUid.trim() : '';
+    if (!studentUid || studentUid.length > 128) {
+      res.status(400).json({ error: 'INVALID_STUDENT_ID', message: '无效的学生账号' });
+      return;
+    }
+
+    const parsed = guardianResetPwdSchema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({
+        error: 'INVALID_PASSWORD',
+        message: parsed.error.issues[0]?.message || '请设置 6~64 位新密码',
+      });
+      return;
+    }
+
+    const link = await db.queryOne<{ id: string }>(
+      `SELECT id FROM guardian_links WHERE parent_user_id = $1 AND student_user_id = $2`,
+      [parentUid, studentUid]
+    );
+    if (!link) {
+      res.status(403).json({ error: 'FORBIDDEN', message: '您尚未绑定该学生，无法重置密码' });
+      return;
+    }
+
+    const updated = await updatePhoneUserPassword(db, {
+      userId: studentUid,
+      newPassword: parsed.data.newPassword,
+    });
+    if (!updated) {
+      res.status(400).json({ error: 'NOT_PHONE_ACCOUNT', message: '该学生账号未绑定手机号密码登录' });
+      return;
+    }
+
+    res.json({ ok: true, studentPhoneMasked: updated.maskedPhone });
   });
 
   return router;
